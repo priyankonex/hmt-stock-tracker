@@ -28,6 +28,14 @@ RATE_LIMIT_COOLDOWN = 300      # 5-minute pause on hmtwatches.in if 429 occurs
 
 _DISCOVERY_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _HMT_IN_BACKOFF_UNTIL = 0.0
+_LIVE_STATS: dict = {
+    "started_at": time.time(),
+    "last_scan_ist": "Starting up...",
+    "in_pages": 0,
+    "store_pages": 0,
+    "in_stock": 0,
+    "tracked_names": [],
+}
 
 
 def load_state() -> dict:
@@ -87,7 +95,6 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
             if item.get("enabled", True):
                 add_watch(item["url"], item.get("name", ""))
 
-    # Fetch sitemap + search gently (sequential) so discovery never triggers 429
     for u in (
         f"{BASE_URL}sitemap.xml",
         f"{BASE_URL}search_products?keys={keyword}&_t={int(time.time())}",
@@ -112,7 +119,6 @@ async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]
     if cached and (now - cached[0]) < DISCOVERY_TTL_SECONDS:
         return cached[1]
     watches = await discover_urls(client, keyword)
-    # Keep previous fuller cache if discovery was temporarily rate-limited
     if cached and len(watches) < len(cached[1]):
         return cached[1]
     if watches:
@@ -174,9 +180,7 @@ async def check_hmt_store(client: httpx.AsyncClient) -> list[monitor.CheckResult
             tag = BeautifulSoup(resp.text, "lxml").select_one("#__NEXT_DATA__")
             if not tag:
                 continue
-            raw_json = tag.get_text()
-            # Any variant on this Kohinoor Quartz page having inStock:true means a dial is live!
-            in_stock = bool(re.search(r'"inStock"\s*:\s*true', raw_json))
+            in_stock = bool(re.search(r'"inStock"\s*:\s*true', tag.get_text()))
             results.append(
                 monitor.CheckResult(
                     product_id=pid,
@@ -193,6 +197,79 @@ async def check_hmt_store(client: httpx.AsyncClient) -> list[monitor.CheckResult
     in_stock_count = sum(1 for r in results if r.status == "in_stock")
     print(f"[hmtwatches.store] Checked {len(results)} Kohinoor Quartz pages ({in_stock_count} in stock)")
     return results
+
+
+def build_status_message() -> str:
+    uptime_mins = int((time.time() - _LIVE_STATS["started_at"]) // 60)
+    hours, mins = divmod(uptime_mins, 60)
+    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s left)"
+    total_unique = _LIVE_STATS["in_pages"] + _LIVE_STATS["store_pages"]
+    return (
+        f"HMT Tracker Status: RUNNING\n"
+        f"Uptime: {hours}h {mins}m\n"
+        f"Unique watches tracked: {total_unique}\n"
+        f"  • hmtwatches.in: {_LIVE_STATS['in_pages']} Quartz ({in_ok})\n"
+        f"  • hmtwatches.store: {_LIVE_STATS['store_pages']} Quartz (OK)\n"
+        f"In stock right now: {_LIVE_STATS['in_stock']}\n"
+        f"Last scan: {_LIVE_STATS['last_scan_ist']}\n\n"
+        f"Tip: Send /list to see all tracked watches."
+    )
+
+
+async def telegram_command_listener() -> None:
+    """Listens for /status and /list commands from your Telegram chat."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    my_chat_id = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
+    if not token or not my_chat_id:
+        return
+
+    api_base = f"https://api.telegram.org/bot{token}"
+    offset = 0
+
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        # Skip old messages from before bot startup
+        try:
+            init = await client.get(f"{api_base}/getUpdates", params={"offset": -1, "limit": 1})
+            updates = init.json().get("result", [])
+            if updates:
+                offset = updates[-1]["update_id"] + 1
+        except Exception:
+            pass
+
+        while True:
+            try:
+                resp = await client.get(
+                    f"{api_base}/getUpdates",
+                    params={"timeout": 25, "offset": offset},
+                )
+                for upd in resp.json().get("result", []):
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id", ""))
+                    text = (msg.get("text") or "").strip().lower()
+                    if chat_id != my_chat_id:
+                        continue
+
+                    if text.startswith("/status"):
+                        reply = build_status_message()
+                    elif text.startswith("/list"):
+                        names = _LIVE_STATS["tracked_names"]
+                        if names:
+                            lines = [f"{i}. {n}" for i, n in enumerate(names, 1)]
+                            reply = f"Tracking {len(names)} unique watches:\n\n" + "\n".join(lines)
+                        else:
+                            reply = "First scan is still in progress—try /list again in 30 seconds."
+                    else:
+                        continue
+
+                    await client.post(
+                        f"{api_base}/sendMessage",
+                        json={"chat_id": my_chat_id, "text": reply},
+                        timeout=15.0,
+                    )
+            except Exception as exc:
+                print(f"[telegram-cmd] Poll error: {exc}")
+                await asyncio.sleep(5.0)
 
 
 def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
@@ -213,9 +290,9 @@ async def run_collection_cycle_async() -> bool:
     now = time.time()
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
     all_results: list[monitor.CheckResult] = []
+    in_valid_count = 0
 
     async with httpx.AsyncClient(http2=True, follow_redirects=True) as client:
-        # 1. Check hmtwatches.in gently (1 by 1 with 3s stagger, stops immediately on 429)
         if time.time() >= _HMT_IN_BACKOFF_UNTIL:
             for kw in SEARCH_KEYWORDS:
                 watches = await get_cached_urls(client, kw)
@@ -224,10 +301,11 @@ async def run_collection_cycle_async() -> bool:
                 site_results: list[monitor.CheckResult] = []
                 for w in watches:
                     if time.time() < _HMT_IN_BACKOFF_UNTIL:
-                        break  # Circuit breaker tripped -> stop immediately
+                        break
                     res = await check_one_async(client, sem, w)
                     site_results.append(res)
                     await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
+                in_valid_count += sum(1 for r in site_results if r.status != "unknown")
                 in_stock_count = sum(1 for r in site_results if r.status == "in_stock")
                 print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz pages ({in_stock_count} in stock)")
                 all_results.extend(site_results)
@@ -235,7 +313,6 @@ async def run_collection_cycle_async() -> bool:
             rem = int(_HMT_IN_BACKOFF_UNTIL - time.time())
             print(f"[hmtwatches.in] Cooling down from 429 ({rem}s left) — checking hmtwatches.store only")
 
-        # 2. Check hmtwatches.store (Amazon SmartBiz — never rate-limits)
         store_results = await check_hmt_store(client)
         all_results.extend(store_results)
 
@@ -265,6 +342,13 @@ async def run_collection_cycle_async() -> bool:
         entry["last_checked_at"] = now
         items[result.product_id] = entry
 
+    # Update live /status & /list telemetry
+    _LIVE_STATS["in_pages"] = in_valid_count
+    _LIVE_STATS["store_pages"] = len(store_results)
+    _LIVE_STATS["in_stock"] = sum(1 for r in valid_results if r.status == "in_stock")
+    _LIVE_STATS["last_scan_ist"] = monitor.datetime.now(monitor.IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+    _LIVE_STATS["tracked_names"] = [r.name for r in valid_results]
+
     if not valid_results:
         errors = state.get("_consecutive_errors", 0) + 1
         state["_consecutive_errors"] = errors
@@ -286,7 +370,6 @@ def run_collection_cycle() -> bool:
 
 
 def get_poll_interval() -> float:
-    """Gentle pause between staggered cycles (total cycle ~45-60s peak, ~90s off-peak)."""
     now_ist = monitor.datetime.now(monitor.IST)
     minutes = now_ist.hour * 60 + now_ist.minute
     in_morning_peak = (8 * 60 + 45) <= minutes <= (12 * 60 + 30)
@@ -299,16 +382,28 @@ def get_poll_interval() -> float:
     return max(20.0, base + random.uniform(-0.15 * base, 0.15 * base))
 
 
-if __name__ == "__main__":
-    monitor.load_env_file()
+async def main_loop_async() -> None:
     max_runtime = int(os.getenv("MAX_RUNTIME_SECONDS", "0"))
     deadline = time.time() + max_runtime if max_runtime > 0 else None
 
-    while True:
-        healthy = run_collection_cycle()
-        if os.getenv("LOOP") != "1":
-            break
-        sleep_s = get_poll_interval() if healthy else 180.0
-        if deadline and (time.time() + sleep_s) >= deadline:
-            break
-        time.sleep(sleep_s)
+    cmd_task = None
+    if os.getenv("LOOP") == "1" and max_runtime == 0:
+        cmd_task = asyncio.create_task(telegram_command_listener())
+
+    try:
+        while True:
+            healthy = await run_collection_cycle_async()
+            if os.getenv("LOOP") != "1":
+                break
+            sleep_s = get_poll_interval() if healthy else 180.0
+            if deadline and (time.time() + sleep_s) >= deadline:
+                break
+            await asyncio.sleep(sleep_s)
+    finally:
+        if cmd_task:
+            cmd_task.cancel()
+
+
+if __name__ == "__main__":
+    monitor.load_env_file()
+    asyncio.run(main_loop_async())
