@@ -15,10 +15,11 @@ import monitor
 BASE_URL = "https://www.hmtwatches.in/"
 STORE_KOHINOOR_PAGES = [
     ("store-quartz-b1", "HMT Kohinoor Quartz B1 [hmtwatches.store]", "https://www.hmtwatches.store/product/0035cf80-48d5-4cf3-a02f-1f36b01071a5", "₹2899"),
-    ("store-quartz-lb", "HMT Kohinoor Quartz B Light Blue Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/9420ec5f-9703-4fcd-8495-1f051c4c6d56", "₹2899"),
+    ("store-quartz-lb", "HMT Kohinoor Quartz B Light Blue Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/9420ec5f-9703-4fcd-8495-1f051c4c6d569", "₹2899"),
     ("store-quartz-sunray", "HMT Kohinoor Quartz Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/3e3d31b3-236d-4611-bb9d-fffb268df514", "₹2599"),
+    ("store-tareeq-quartz", "HMT Tareeq Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/6a41455b-5f12-4ee9-bec2-185c45f1d569", "₹2499"),
 ]
-SEARCH_KEYWORDS = ["kohinoor"]
+SEARCH_KEYWORDS = ["kohinoor", "tareeq"]
 STATE_FILE = Path("kohinoor_state.json")
 MAX_CONCURRENCY = 1            # 1 at a time + stagger prevents HTTP 429 bursts
 PER_PAGE_STAGGER_SECONDS = 3.0
