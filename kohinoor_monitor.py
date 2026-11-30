@@ -13,19 +13,18 @@ from bs4 import BeautifulSoup
 import monitor
 
 BASE_URL = "https://www.hmtwatches.in/"
-STORE_KOHINOOR_PAGES = [
+STORE_PAGES = [
     ("store-quartz-b1", "HMT Kohinoor Quartz B1 [hmtwatches.store]", "https://www.hmtwatches.store/product/0035cf80-48d5-4cf3-a02f-1f36b01071a5", "₹2899"),
-    ("store-quartz-lb", "HMT Kohinoor Quartz B Light Blue Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/9420ec5f-9703-4fcd-8495-1f051c4c6d569", "₹2899"),
     ("store-quartz-sunray", "HMT Kohinoor Quartz Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/3e3d31b3-236d-4611-bb9d-fffb268df514", "₹2599"),
     ("store-tareeq-quartz", "HMT Tareeq Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/6a41455b-5f12-4ee9-bec2-185c45f1d569", "₹2499"),
 ]
 SEARCH_KEYWORDS = ["kohinoor", "tareeq"]
 STATE_FILE = Path("kohinoor_state.json")
-MAX_CONCURRENCY = 1            # 1 at a time + stagger prevents HTTP 429 bursts
-PER_PAGE_STAGGER_SECONDS = 3.0
-DISCOVERY_TTL_SECONDS = 1800   # Refresh hmtwatches.in URL list every 30 minutes
+MAX_CONCURRENCY = 1
+PER_PAGE_STAGGER_SECONDS = 1.5  # Tiny 2KB JSON -> fast and gentle (~25 req/min max)
+DISCOVERY_TTL_SECONDS = 1800    # Refresh URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
-RATE_LIMIT_COOLDOWN = 300      # 5-minute pause on hmtwatches.in if 429 occurs
+RATE_LIMIT_COOLDOWN = 300
 
 _DISCOVERY_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _HMT_IN_BACKOFF_UNTIL = 0.0
@@ -80,11 +79,13 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
         ):
             return
         seen.add(clean_url)
-        slug_match = re.search(r"(product-\d+-[a-z0-9-]+)", clean_url, re.I)
+        slug_match = re.search(r"(product-(\d+)-[a-z0-9-]+)", clean_url, re.I)
         watch_id = slug_match.group(1).lower() if slug_match else clean_url
+        numeric_id = slug_match.group(2) if slug_match else None
         pretty_name = fallback_name or re.sub(r"^product-\d+-", "", watch_id).replace("-", " ").title()
         watches.append({
             "id": watch_id,
+            "numeric_id": numeric_id,
             "name": pretty_name,
             "url": clean_url,
             "purchase_root_selector": "div._product-detail-content",
@@ -101,7 +102,7 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
         f"{BASE_URL}search_products?keys={keyword}&_t={int(time.time())}",
     ):
         try:
-            resp = await client.get(u, headers=monitor.HEADERS, timeout=25.0)
+            resp = await client.get(u, headers=monitor.HEADERS, timeout=20.0)
             if resp.status_code == 200:
                 for slug in re.findall(r"https?://[^\"'<\s]*product-\d+-[a-z0-9-]+", resp.text, re.I):
                     add_watch(slug)
@@ -109,7 +110,7 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
                     add_watch(urljoin(BASE_URL, rel.lstrip("/")))
         except httpx.HTTPError:
             continue
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(1.5)
 
     return watches
 
@@ -127,61 +128,95 @@ async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]
     return watches
 
 
+async def fetch_html_qty(client: httpx.AsyncClient, url: str) -> int | None:
+    """Reads exact unit count from var prodQty = parseInt("...") on the live product page."""
+    try:
+        sep = "&" if "?" in url else "?"
+        resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=15.0)
+        if resp.status_code == 200:
+            m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', resp.text)
+            if m:
+                return int(m.group(1))
+    except httpx.HTTPError:
+        pass
+    return None
+
+
 async def check_one_async(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, product: dict
 ) -> monitor.CheckResult:
+    """Fast JSON check via /product_view?id=<num> with 1 auto-retry and HTML qty confirmation."""
     global _HMT_IN_BACKOFF_UNTIL
+    num_id = product.get("numeric_id")
+    if not num_id:
+        m = re.search(r"product-(\d+)-", product["url"])
+        num_id = m.group(1) if m else None
+
     async with sem:
-        try:
-            sep = "&" if "?" in product["url"] else "?"
-            resp = await client.get(
-                f"{product['url']}{sep}_t={int(time.time())}",
-                headers=monitor.HEADERS,
-                timeout=25.0,
-            )
-            if resp.status_code == 429:
-                retry_after = int(resp.headers.get("Retry-After", RATE_LIMIT_COOLDOWN))
-                wait_s = max(retry_after, RATE_LIMIT_COOLDOWN)
-                _HMT_IN_BACKOFF_UNTIL = time.time() + wait_s
-                print(f"  [hmtwatches.in] HTTP 429 — pausing hmtwatches.in for {wait_s}s")
-                return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
-            if resp.status_code == 404:
-                return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
-            if resp.status_code != 200:
-                return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
+        for attempt in range(2):
+            try:
+                if num_id:
+                    api_url = f"{BASE_URL}product_view?id={num_id}&_t={int(time.time())}"
+                    resp = await client.get(api_url, headers=monitor.HEADERS, timeout=12.0)
+                else:
+                    sep = "&" if "?" in product["url"] else "?"
+                    resp = await client.get(f"{product['url']}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=15.0)
 
-            first = monitor.parse_html(resp.text, product)
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After", RATE_LIMIT_COOLDOWN))
+                    wait_s = max(retry_after, RATE_LIMIT_COOLDOWN)
+                    _HMT_IN_BACKOFF_UNTIL = time.time() + wait_s
+                    print(f"  [hmtwatches.in] HTTP 429 — pausing hmtwatches.in for {wait_s}s")
+                    return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
+                if resp.status_code == 404:
+                    return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
+                if resp.status_code != 200:
+                    return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
 
-            if first.status == "in_stock":
-                await asyncio.sleep(2.0)
-                resp2 = await client.get(
-                    f"{product['url']}{sep}_t={int(time.time())}",
-                    headers=monitor.HEADERS,
-                    timeout=25.0,
-                )
-                if resp2.status_code == 200:
-                    second = monitor.parse_html(resp2.text, product)
-                    if second.status != "in_stock":
-                        return second
-            return first
-        except httpx.HTTPError as exc:
-            print(f"  [{product['id']}] Timeout/error: {exc}")
-            return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
+                if num_id:
+                    details = (resp.json() or {}).get("product_details") or {}
+                    in_stock_val = str(details.get("in_stock", "")).strip().lower()
+                    title = details.get("product_title") or product["name"]
+                    price_val = details.get("product_price")
+                    price = f"₹{price_val}" if price_val else "N/A"
+
+                    if in_stock_val == "yes":
+                        await asyncio.sleep(1.5)
+                        qty = await fetch_html_qty(client, product["url"])
+                        # Confirm still >0 if qty was readable
+                        if qty == 0:
+                            return monitor.CheckResult(product["id"], title, product["url"], "out_of_stock", price, 0)
+                        return monitor.CheckResult(product["id"], title, product["url"], "in_stock", price, qty)
+                    elif in_stock_val == "no":
+                        return monitor.CheckResult(product["id"], title, product["url"], "out_of_stock", price, 0)
+                    return monitor.CheckResult(product["id"], title, product["url"], "unknown", price)
+
+                return monitor.parse_html(resp.text, product)
+            except (httpx.HTTPError, ValueError) as exc:
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                print(f"  [{product['id']}] Error after retry: {exc}")
+                return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
+    return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
 
 
 async def check_hmt_store(client: httpx.AsyncClient) -> list[monitor.CheckResult]:
-    """Checks the 3 direct Kohinoor Quartz product pages on hmtwatches.store."""
+    """Checks Kohinoor & Tareeq Quartz pages on hmtwatches.store including exact stock qty."""
     results: list[monitor.CheckResult] = []
-    for pid, name, url, fallback_price in STORE_KOHINOOR_PAGES:
+    for pid, name, url, fallback_price in STORE_PAGES:
         try:
-            resp = await client.get(f"{url}?_t={int(time.time())}", headers=monitor.HEADERS, timeout=25.0)
+            resp = await client.get(f"{url}?_t={int(time.time())}", headers=monitor.HEADERS, timeout=15.0)
             if resp.status_code != 200:
                 print(f"[hmtwatches.store] {pid} HTTP {resp.status_code}")
                 continue
             tag = BeautifulSoup(resp.text, "lxml").select_one("#__NEXT_DATA__")
             if not tag:
                 continue
-            in_stock = bool(re.search(r'"inStock"\s*:\s*true', tag.get_text()))
+            raw_json = tag.get_text()
+            in_stock = bool(re.search(r'"inStock"\s*:\s*true', raw_json))
+            qtys = [int(q) for q in re.findall(r'"quantity"\s*:\s*(\d+)', raw_json) if int(q) > 0]
+            stock_qty = sum(qtys) if (in_stock and qtys) else (0 if not in_stock else None)
             results.append(
                 monitor.CheckResult(
                     product_id=pid,
@@ -189,6 +224,7 @@ async def check_hmt_store(client: httpx.AsyncClient) -> list[monitor.CheckResult
                     url=url,
                     status="in_stock" if in_stock else "out_of_stock",
                     price=fallback_price,
+                    stock_qty=stock_qty,
                 )
             )
         except httpx.HTTPError as exc:
@@ -196,7 +232,7 @@ async def check_hmt_store(client: httpx.AsyncClient) -> list[monitor.CheckResult
         await asyncio.sleep(1.0)
 
     in_stock_count = sum(1 for r in results if r.status == "in_stock")
-    print(f"[hmtwatches.store] Checked {len(results)} Kohinoor Quartz pages ({in_stock_count} in stock)")
+    print(f"[hmtwatches.store] Checked {len(results)} Quartz pages ({in_stock_count} in stock)")
     return results
 
 
@@ -218,7 +254,6 @@ def build_status_message() -> str:
 
 
 async def telegram_command_listener() -> None:
-    """Listens for /status and /list commands from your Telegram chat."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     my_chat_id = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
     if not token or not my_chat_id:
@@ -228,7 +263,6 @@ async def telegram_command_listener() -> None:
     offset = 0
 
     async with httpx.AsyncClient(timeout=35.0) as client:
-        # Skip old messages from before bot startup
         try:
             init = await client.get(f"{api_base}/getUpdates", params={"offset": -1, "limit": 1})
             updates = init.json().get("result", [])
@@ -239,10 +273,7 @@ async def telegram_command_listener() -> None:
 
         while True:
             try:
-                resp = await client.get(
-                    f"{api_base}/getUpdates",
-                    params={"timeout": 25, "offset": offset},
-                )
+                resp = await client.get(f"{api_base}/getUpdates", params={"timeout": 25, "offset": offset})
                 for upd in resp.json().get("result", []):
                     offset = upd["update_id"] + 1
                     msg = upd.get("message") or {}
@@ -279,21 +310,24 @@ def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
     minutes = now_ist.hour * 60 + now_ist.minute
     if (8 * 60 + 45) <= minutes <= (9 * 60) and state.get("_last_heartbeat_date") != today:
         send_telegram_notice(
-            f"HMT Tracker alive — watching {watch_count} Kohinoor Quartz pages across hmtwatches.in & hmtwatches.store."
+            f"HMT Tracker alive — watching {watch_count} Kohinoor & Tareeq Quartz watches across hmtwatches.in & hmtwatches.store."
         )
         state["_last_heartbeat_date"] = today
 
 
-async def run_collection_cycle_async() -> bool:
+async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = None) -> bool:
     state = load_state()
     items = state.setdefault("items", {})
     baseline_done = state.get("_baseline_done", False)
     now = time.time()
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
     all_results: list[monitor.CheckResult] = []
+    seen_ids: set[str] = set()
     in_valid_count = 0
 
-    async with httpx.AsyncClient(http2=True, follow_redirects=True) as client:
+    own_client = shared_client is None
+    client = shared_client or httpx.AsyncClient(http2=True, follow_redirects=True)
+    try:
         if time.time() >= _HMT_IN_BACKOFF_UNTIL:
             for kw in SEARCH_KEYWORDS:
                 watches = await get_cached_urls(client, kw)
@@ -301,6 +335,9 @@ async def run_collection_cycle_async() -> bool:
                     continue
                 site_results: list[monitor.CheckResult] = []
                 for w in watches:
+                    if w["id"] in seen_ids:
+                        continue
+                    seen_ids.add(w["id"])
                     if time.time() < _HMT_IN_BACKOFF_UNTIL:
                         break
                     res = await check_one_async(client, sem, w)
@@ -308,7 +345,7 @@ async def run_collection_cycle_async() -> bool:
                     await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
                 in_valid_count += sum(1 for r in site_results if r.status != "unknown")
                 in_stock_count = sum(1 for r in site_results if r.status == "in_stock")
-                print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz pages ({in_stock_count} in stock)")
+                print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz JSON ({in_stock_count} in stock)")
                 all_results.extend(site_results)
         else:
             rem = int(_HMT_IN_BACKOFF_UNTIL - time.time())
@@ -316,6 +353,9 @@ async def run_collection_cycle_async() -> bool:
 
         store_results = await check_hmt_store(client)
         all_results.extend(store_results)
+    finally:
+        if own_client:
+            await client.aclose()
 
     valid_results = [r for r in all_results if r.status != "unknown"]
     for result in valid_results:
@@ -334,7 +374,7 @@ async def run_collection_cycle_async() -> bool:
             try:
                 monitor.send_telegram(result)
                 entry["last_alerted_at"] = now
-                print(f"  RESTOCK ALERT SENT: {result.name} ({result.price})")
+                print(f"  RESTOCK ALERT SENT: {result.name} ({result.price}, qty={result.stock_qty})")
             except Exception as exc:
                 print(f"  Telegram failed for {result.name}: {exc} (will retry next cycle)")
                 continue
@@ -343,7 +383,6 @@ async def run_collection_cycle_async() -> bool:
         entry["last_checked_at"] = now
         items[result.product_id] = entry
 
-    # Update live /status & /list telemetry
     _LIVE_STATS["in_pages"] = in_valid_count
     _LIVE_STATS["store_pages"] = len(store_results)
     _LIVE_STATS["in_stock"] = sum(1 for r in valid_results if r.status == "in_stock")
@@ -379,7 +418,7 @@ def get_poll_interval() -> float:
     if in_morning_peak or in_evening_peak:
         base = int(os.getenv("PEAK_POLL_SECONDS", "25"))
     else:
-        base = int(os.getenv("POLL_SECONDS", "60"))
+        base = int(os.getenv("POLL_SECONDS", "35"))
     return max(20.0, base + random.uniform(-0.15 * base, 0.15 * base))
 
 
@@ -391,18 +430,20 @@ async def main_loop_async() -> None:
     if os.getenv("LOOP") == "1" and max_runtime == 0:
         cmd_task = asyncio.create_task(telegram_command_listener())
 
-    try:
-        while True:
-            healthy = await run_collection_cycle_async()
-            if os.getenv("LOOP") != "1":
-                break
-            sleep_s = get_poll_interval() if healthy else 180.0
-            if deadline and (time.time() + sleep_s) >= deadline:
-                break
-            await asyncio.sleep(sleep_s)
-    finally:
-        if cmd_task:
-            cmd_task.cancel()
+    # Persistent HTTP/TLS client reuses connections & cookies -> much faster
+    async with httpx.AsyncClient(http2=True, follow_redirects=True) as shared_client:
+        try:
+            while True:
+                healthy = await run_collection_cycle_async(shared_client)
+                if os.getenv("LOOP") != "1":
+                    break
+                sleep_s = get_poll_interval() if healthy else 180.0
+                if deadline and (time.time() + sleep_s) >= deadline:
+                    break
+                await asyncio.sleep(sleep_s)
+        finally:
+            if cmd_task:
+                cmd_task.cancel()
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ class CheckResult:
     url: str
     status: Status
     price: str = "N/A"
+    stock_qty: int | None = None
 
 
 def load_env_file() -> None:
@@ -176,14 +177,16 @@ def send_telegram(result: CheckResult) -> None:
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
     now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
 
+    stock_line = f"Stock: {result.stock_qty} units\n" if result.stock_qty is not None else ""
     message = (
         f"HMT RESTOCK DETECTED\n\n"
         f"Watch: {result.name}\n"
         f"Price: {result.price}\n"
+        f"{stock_line}"
         f"Detected: {now_ist}\n\n"
         f"Link: {result.url}"
     )
-
+    
     resp = httpx.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
         json={"chat_id": chat_id, "text": message},
