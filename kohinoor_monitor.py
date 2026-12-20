@@ -16,15 +16,24 @@ BASE_URL = "https://www.hmtwatches.in/"
 STORE_PAGES = [
     ("store-quartz-b1", "HMT Kohinoor Quartz B1 [hmtwatches.store]", "https://www.hmtwatches.store/product/0035cf80-48d5-4cf3-a02f-1f36b01071a5", "₹2899"),
     ("store-quartz-sunray", "HMT Kohinoor Quartz Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/3e3d31b3-236d-4611-bb9d-fffb268df514", "₹2599"),
+    ("store-quartz-matte", "HMT Kohinoor Quartz Matte [hmtwatches.store]", "https://www.hmtwatches.store/product/1ebd9f44-2c38-4fa2-8596-67cda4608fed", "₹2599"),
+    ("store-quartz-b-pink-sunray", "HMT Kohinoor Quartz B Pink Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/e1b512c1-35d7-4941-bc1d-c7e3f016de15", "₹2899"),
+    ("store-quartz-b-lb-sunray", "HMT Kohinoor Quartz B Light Blue Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/9420ec5f-9703-4fcd-8495-1f051c4c6d56", "₹2899"),
+    ("store-quartz-b-maroon-sunray", "HMT Kohinoor Quartz B Maroon Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/77733243-645c-4eac-8e69-63425e1cc09b", "₹2899"),
+    ("store-quartz-b-db-matte", "HMT Kohinoor Quartz B Dark Blue Matte [hmtwatches.store]", "https://www.hmtwatches.store/product/1642e06c-2007-4f4d-bbe5-0b0d23f6ac97", "₹2899"),
+    ("store-quartz-b-lb-matte", "HMT Kohinoor Quartz B Light Blue Matte [hmtwatches.store]", "https://www.hmtwatches.store/product/3de23e81-0c62-4528-af3a-e71c9b6298ca", "₹2899"),
+    ("store-quartz-b-green", "HMT Kohinoor Quartz B Green [hmtwatches.store]", "https://www.hmtwatches.store/product/00d1cff6-95e4-4f4b-92ea-1fce7a7d932d", "₹2899"),
+    ("store-quartz-b-grey", "HMT Kohinoor Quartz B Grey [hmtwatches.store]", "https://www.hmtwatches.store/product/a2c92e96-d388-4922-bcfe-8d6b58af7589", "₹2899"),
+    ("store-quartz-b-kannada-black", "HMT Kohinoor Quartz B Kannada Black [hmtwatches.store]", "https://www.hmtwatches.store/product/362eae8f-3ea9-41a4-a88b-2fea72d738e2", "₹2899"),
     ("store-tareeq-quartz", "HMT Tareeq Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/6a41455b-5f12-4ee9-bec2-185c45f1d569", "₹2499"),
 ]
 SEARCH_KEYWORDS = ["kohinoor", "tareeq"]
 STATE_FILE = Path("kohinoor_state.json")
 MAX_CONCURRENCY = 1
-PER_PAGE_STAGGER_SECONDS = 1.5  # Tiny 2KB JSON -> fast and gentle (~25 req/min max)
+PER_PAGE_STAGGER_SECONDS = 3.5  # Smooth pace (~17 req/min) to avoid 429
 DISCOVERY_TTL_SECONDS = 1800    # Refresh URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
-RATE_LIMIT_COOLDOWN = 300
+RATE_LIMIT_COOLDOWN = 120
 
 _DISCOVERY_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _HMT_IN_BACKOFF_UNTIL = 0.0
@@ -132,7 +141,7 @@ async def fetch_html_qty(client: httpx.AsyncClient, url: str) -> int | None:
     """Reads exact unit count from var prodQty = parseInt("...") on the live product page."""
     try:
         sep = "&" if "?" in url else "?"
-        resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=15.0)
+        resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=5.0)
         if resp.status_code == 200:
             m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', resp.text)
             if m:
@@ -166,6 +175,7 @@ async def check_one_async(
                     retry_after = int(resp.headers.get("Retry-After", RATE_LIMIT_COOLDOWN))
                     wait_s = max(retry_after, RATE_LIMIT_COOLDOWN)
                     _HMT_IN_BACKOFF_UNTIL = time.time() + wait_s
+                    client.cookies.clear()
                     print(f"  [hmtwatches.in] HTTP 429 — pausing hmtwatches.in for {wait_s}s")
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
                 if resp.status_code == 404:
@@ -181,7 +191,7 @@ async def check_one_async(
                     price = f"₹{price_val}" if price_val else "N/A"
 
                     if in_stock_val == "yes":
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(0.5)
                         qty = await fetch_html_qty(client, product["url"])
                         # Confirm still >0 if qty was readable
                         if qty == 0:
@@ -362,7 +372,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
         entry = items.get(result.product_id, {"status": "unknown", "last_alerted_at": 0})
         prev_status = entry["status"]
 
-        cooldown_ok = (now - entry.get("last_alerted_at", 0)) >= monitor.COOLDOWN_SECONDS
+        cooldown_ok = (now - entry.get("last_alerted_at", 0)) >= 300
         should_alert = (
             baseline_done
             and result.status == "in_stock"
@@ -384,6 +394,14 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
         items[result.product_id] = entry
 
     _LIVE_STATS["in_pages"] = in_valid_count
+    if in_valid_count == 0:
+        state["_in_zero_streak"] = state.get("_in_zero_streak", 0) + 1
+        if state["_in_zero_streak"] == 3:
+            send_telegram_notice("HMT Tracker warning: hmtwatches.in returned 0 valid watches for 3 consecutive scans.")
+    else:
+        if state.get("_in_zero_streak", 0) >= 3:
+            send_telegram_notice(f"HMT Tracker recovered: hmtwatches.in is back online ({in_valid_count} Quartz).")
+        state["_in_zero_streak"] = 0
     _LIVE_STATS["store_pages"] = len(store_results)
     _LIVE_STATS["in_stock"] = sum(1 for r in valid_results if r.status == "in_stock")
     _LIVE_STATS["last_scan_ist"] = monitor.datetime.now(monitor.IST).strftime("%d %b %Y, %I:%M:%S %p IST")
@@ -413,7 +431,7 @@ def get_poll_interval() -> float:
     now_ist = monitor.datetime.now(monitor.IST)
     minutes = now_ist.hour * 60 + now_ist.minute
     in_morning_peak = (8 * 60 + 45) <= minutes <= (12 * 60 + 30)
-    in_evening_peak = (17 * 60 + 45) <= minutes <= (19 * 60 + 0)
+    in_evening_peak = (17 * 60 + 45) <= minutes <= (20 * 60 + 30)
 
     if in_morning_peak or in_evening_peak:
         base = int(os.getenv("PEAK_POLL_SECONDS", "25"))

@@ -1,8 +1,96 @@
 [
   {
-    "id": "kohinoor-b1-dark-blue",
+    "id": "kohinoor-b1-dark-blue-sunray",
     "name": "HMT Kohinoor Quartz B1 Dark Blue Sunray",
     "url": "https://www.hmtwatches.in/product-1171-hmt-kohinoor-quartz-b1-dark-blue-sunray",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-pink-sunray",
+    "name": "HMT Kohinoor Quartz B1 Pink Sunray",
+    "url": "https://www.hmtwatches.in/product-1112-hmt-kohinoor-quartz-b1-pink-sunray",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-light-blue-sunray",
+    "name": "HMT Kohinoor Quartz B1 Light Blue Sunray",
+    "url": "https://www.hmtwatches.in/product-1108-hmt-kohinoor-quartz-b1-light-blue-sunray",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-maroon",
+    "name": "HMT Kohinoor Quartz B1 Maroon",
+    "url": "https://www.hmtwatches.in/product-1098-hmt-kohinoor-quartz-b1-maroon",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-dark-blue-matte",
+    "name": "HMT Kohinoor Quartz B1 Dark Blue Matte",
+    "url": "https://www.hmtwatches.in/product-1101-hmt-kohinoor-quartz-b1-dark-blue-matte",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-grey",
+    "name": "HMT Kohinoor Quartz B1 Grey",
+    "url": "https://www.hmtwatches.in/product-1103-hmt-kohinoor-quartz-b1-grey",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-yellow",
+    "name": "HMT Kohinoor Quartz B1 Yellow",
+    "url": "https://www.hmtwatches.in/product-1104-hmt-kohinoor-quartz-b1-yellow",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-green-hq",
+    "name": "HMT Kohinoor Quartz B1 Green HQ",
+    "url": "https://www.hmtwatches.in/product-1111-hmt-kohinoor-quartz-b1-green-hq",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-silver",
+    "name": "HMT Kohinoor Quartz B1 Silver",
+    "url": "https://www.hmtwatches.in/product-1148-hmt-kohinoor-quartz-b1-silver",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "kohinoor-b1-black",
+    "name": "HMT Kohinoor Quartz B1 Black",
+    "url": "https://www.hmtwatches.in/product-1153-hmt-kohinoor-quartz-b1-black",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "tareeq-quartz-turquoise-blue",
+    "name": "HMT Tareeq Quartz Turquoise Blue",
+    "url": "https://www.hmtwatches.in/product-686-hmt-tareeq-quartz-turquoise-blue",
+    "purchase_root_selector": "div._product-detail-content",
+    "price_selector": ".price, .product-price, ._p-price-box",
+    "enabled": true
+  },
+  {
+    "id": "tareeq-quartz-sunray-blue",
+    "name": "HMT Tareeq Quartz Sunray Blue",
+    "url": "https://www.hmtwatches.in/product-687-hmt-tareeq-quartz-sunray-blue",
     "purchase_root_selector": "div._product-detail-content",
     "price_selector": ".price, .product-price, ._p-price-box",
     "enabled": true
