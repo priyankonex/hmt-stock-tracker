@@ -349,10 +349,11 @@ def _format_qty_html(ev: dict) -> str:
     qty = ev.get("qty")
     note = ev.get("note")
     if qty is not None:
-        return f"<b>{qty}u</b>"
+        unit_word = "unit" if qty == 1 else "units"
+        return f"<b>{qty} {unit_word}</b>"
     if note:
         return f"<i>{html.escape(str(note))}</i>"
-    return "<i>n/a</i>"
+    return "<i>qty n/a</i>"
 
 
 def _is_peak_now() -> bool:
@@ -411,12 +412,13 @@ def build_history_message(query: str = "") -> str:
         emoji = _dial_emoji(name)
         latest = max(hist, key=lambda e: e.get("ts", 0))
         when = html.escape(_compact_ist(latest.get("ist", "Unknown")))
+        drop_word = "drop" if len(hist) == 1 else "drops"
         lines.append(
-            f"{emoji} <b>{short}</b> — <code>{len(hist)}x</code>\n"
-            f"   └ {when} • {_format_qty_html(latest)}"
+            f"{emoji} <b>{short}</b> — <code>{len(hist)} {drop_word}</code>\n"
+            f"   └ {when} • {_format_qty_html(latest)}\n"
         )
     lines.append(
-        "\n<i>Peak windows: 11:45 AM–2:30 PM &amp; 5:15–7:55 PM IST</i>\n"
+        "<i>Peak windows: 11:45 AM–2:30 PM &amp; 5:15–7:55 PM IST</i>\n"
         "<i>Details:</i> <code>/history dark blue</code>"
     )
     return "\n".join(lines)
