@@ -31,7 +31,7 @@ SEARCH_KEYWORDS = ["kohinoor", "tareeq"]
 STATE_FILE = Path("kohinoor_state.json")
 MAX_CONCURRENCY = 1
 STORE_CONCURRENCY = 4
-PER_PAGE_STAGGER_SECONDS = 6.5  # Stay under ~10 req/min Nginx limit on hmtwatches.in
+PER_PAGE_STAGGER_SECONDS = 1.5  # HTML product pages (no /product_view 429 limit); 12 pages ~18s
 DISCOVERY_TTL_SECONDS = 1800    # Refresh URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
 RATE_LIMIT_COOLDOWN = 300
@@ -87,6 +87,7 @@ async def fetch_sitemap_cached(client: httpx.AsyncClient) -> str:
         resp = await client.get(f"{BASE_URL}sitemap.xml", headers=monitor.HEADERS, timeout=20.0)
         if resp.status_code == 200 and resp.text:
             _SITEMAP_CACHE = (now, resp.text)
+            await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
             return resp.text
     except httpx.HTTPError:
         pass
@@ -142,7 +143,7 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
             extract_from_text(resp.text)
     except httpx.HTTPError:
         pass
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
 
     return watches
 
@@ -160,22 +161,30 @@ async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]
     return watches
 
 
+def _extract_html_meta(html: str) -> tuple[int | None, str | None]:
+    """Extracts exact unit count (prodQty) and og:image from a product page's HTML."""
+    qty = None
+    m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', html)
+    if m:
+        qty = int(m.group(1))
+    img = None
+    og_m = re.search(
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.I,
+    )
+    if og_m:
+        img = urljoin(BASE_URL, og_m.group(1).strip())
+    return qty, img
+
+
 async def fetch_html_meta(client: httpx.AsyncClient, url: str) -> tuple[int | None, str | None]:
     """Reads exact unit count (prodQty) and product photo (og:image) in one request."""
     try:
         sep = "&" if "?" in url else "?"
         resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=5.0)
         if resp.status_code == 200:
-            qty = None
-            m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', resp.text)
-            if m:
-                qty = int(m.group(1))
-            img = None
-            soup = BeautifulSoup(resp.text, "lxml")
-            og = soup.select_one('meta[property="og:image"]')
-            if og and og.get("content"):
-                img = urljoin(BASE_URL, og["content"].strip())
-            return qty, img
+            return _extract_html_meta(resp.text)
     except httpx.HTTPError:
         pass
     return None, None
@@ -183,43 +192,30 @@ async def fetch_html_meta(client: httpx.AsyncClient, url: str) -> tuple[int | No
 
 async def fetch_html_qty(client: httpx.AsyncClient, url: str) -> int | None:
     """Reads exact unit count from var prodQty = parseInt("...") on the live product page."""
-    try:
-        sep = "&" if "?" in url else "?"
-        resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=5.0)
-        if resp.status_code == 200:
-            m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', resp.text)
-            if m:
-                return int(m.group(1))
-    except httpx.HTTPError:
-        pass
-    return None
+    qty, _ = await fetch_html_meta(client, url)
+    return qty
 
 
 async def check_one_async(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, product: dict
 ) -> monitor.CheckResult:
-    """Fast JSON check via /product_view?id=<num> with 1 auto-retry and HTML qty confirmation."""
+    """Checks HTML product page directly (bypasses /product_view 429 limit) + parses prodQty in 1 request."""
     global _HMT_IN_BACKOFF_UNTIL
-    num_id = product.get("numeric_id")
-    if not num_id:
-        m = re.search(r"product-(\d+)-", product["url"])
-        num_id = m.group(1) if m else None
 
     async with sem:
         for attempt in range(2):
             try:
-                if num_id:
-                    api_url = f"{BASE_URL}product_view?id={num_id}&_t={int(time.time())}"
-                    resp = await client.get(api_url, headers=monitor.HEADERS, timeout=12.0)
-                else:
-                    sep = "&" if "?" in product["url"] else "?"
-                    resp = await client.get(f"{product['url']}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=15.0)
+                sep = "&" if "?" in product["url"] else "?"
+                resp = await client.get(
+                    f"{product['url']}{sep}_t={int(time.time())}",
+                    headers=monitor.HEADERS,
+                    timeout=15.0,
+                )
 
                 if resp.status_code == 429:
                     retry_after = int(resp.headers.get("Retry-After", RATE_LIMIT_COOLDOWN))
                     wait_s = max(retry_after, RATE_LIMIT_COOLDOWN)
                     _HMT_IN_BACKOFF_UNTIL = time.time() + wait_s
-                    client.cookies.clear()
                     print(f"  [hmtwatches.in] HTTP 429 — pausing hmtwatches.in for {wait_s}s")
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
                 if resp.status_code == 404:
@@ -227,24 +223,21 @@ async def check_one_async(
                 if resp.status_code != 200:
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
 
-                if num_id:
-                    details = (resp.json() or {}).get("product_details") or {}
-                    in_stock_val = str(details.get("in_stock", "")).strip().lower()
-                    title = details.get("product_title") or product["name"]
-                    price_val = details.get("product_price")
-                    price = f"₹{price_val}" if price_val else "N/A"
+                # Detect unpublished product pages that 302-redirect back to the homepage
+                final_clean = str(resp.url).split("?")[0].rstrip("/")
+                if final_clean == BASE_URL.rstrip("/"):
+                    return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
 
-                    if in_stock_val == "yes":
-                        await asyncio.sleep(0.5)
-                        qty, img_url = await fetch_html_meta(client, product["url"])
-                        if qty == 0:
-                            return monitor.CheckResult(product["id"], title, product["url"], "out_of_stock", price, 0)
-                        return monitor.CheckResult(product["id"], title, product["url"], "in_stock", price, qty, img_url)
-                    elif in_stock_val == "no":
-                        return monitor.CheckResult(product["id"], title, product["url"], "out_of_stock", price, 0)
-                    return monitor.CheckResult(product["id"], title, product["url"], "unknown", price)
+                res = monitor.parse_html(resp.text, product)
+                qty, img_url = _extract_html_meta(resp.text)
 
-                return monitor.parse_html(resp.text, product)
+                if res.status == "in_stock":
+                    if qty == 0:
+                        return monitor.CheckResult(res.product_id, res.name, res.url, "out_of_stock", res.price, 0, img_url)
+                    return monitor.CheckResult(res.product_id, res.name, res.url, "in_stock", res.price, qty, img_url)
+                if res.status == "out_of_stock":
+                    return monitor.CheckResult(res.product_id, res.name, res.url, "out_of_stock", res.price, 0, img_url)
+                return res
             except (httpx.HTTPError, ValueError) as exc:
                 if attempt == 0:
                     await asyncio.sleep(1.0)
@@ -356,7 +349,6 @@ def build_history_message(query: str = "") -> str:
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)
 
-    # Summary view sorted by most recent drop timestamp
     records.sort(key=lambda r: max((e.get("ts", 0) for e in r[2]), default=0), reverse=True)
     total_drops = sum(len(r[2]) for r in records)
     lines = [f"HMT Restock History ({total_drops} drops across {len(records)} dials):\n"]
@@ -528,7 +520,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
                 await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
             valid_count += sum(1 for r in site_results if r.status != "unknown")
             in_stock_count = sum(1 for r in site_results if r.status == "in_stock")
-            print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz JSON ({in_stock_count} in stock)")
+            print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz HTML ({in_stock_count} in stock)")
             results.extend(site_results)
         return results, valid_count
 
@@ -548,11 +540,11 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     valid_results = [r for r in all_results if r.status != "unknown"]
 
     _LIVE_STATS["in_pages"] = in_valid_count
-    if in_valid_count == 0:
+    if in_valid_count == 0 and time.time() >= _HMT_IN_BACKOFF_UNTIL:
         state["_in_zero_streak"] = state.get("_in_zero_streak", 0) + 1
         if state["_in_zero_streak"] == 6:
             send_telegram_notice("HMT Tracker warning: hmtwatches.in returned 0 valid watches for 6 consecutive scans.")
-    else:
+    elif in_valid_count > 0:
         if state.get("_in_zero_streak", 0) >= 6:
             send_telegram_notice(f"HMT Tracker recovered: hmtwatches.in is back online ({in_valid_count} Quartz).")
         state["_in_zero_streak"] = 0
