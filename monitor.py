@@ -38,6 +38,7 @@ class CheckResult:
     status: Status
     price: str = "N/A"
     stock_qty: int | None = None
+    image_url: str | None = None
 
 
 def load_env_file() -> None:
@@ -173,23 +174,99 @@ def check_stock(client: httpx.Client, product: dict) -> CheckResult:
 
 
 def send_telegram(result: CheckResult) -> None:
+    import html as _html
+    import re as _re
+
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
-    now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+    now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
-    stock_line = f"Stock: {result.stock_qty} units\n" if result.stock_qty is not None else ""
-    message = (
-        f"HMT RESTOCK DETECTED\n\n"
-        f"Watch: {result.name}\n"
-        f"Price: {result.price}\n"
-        f"{stock_line}"
-        f"Detected: {now_ist}\n\n"
-        f"Link: {result.url}"
+    clean_name = _re.sub(r"\s*\[hmtwatches\.store\]", "", result.name, flags=_re.I).strip()
+    low = clean_name.lower()
+    if "kohinoor" in low:
+        series = "Kohinoor"
+    elif "tareeq" in low:
+        series = "Tareeq"
+    else:
+        series = "HMT"
+
+    dial = _re.sub(
+        r"^hmt\s+(?:kohinoor|tareeq)\s+quartz\s*(?:b1|b)?\s*",
+        "",
+        clean_name,
+        flags=_re.I,
+    ).strip() or "Quartz"
+
+    dlow = dial.lower()
+    if "pink" in dlow:
+        emoji = "🩷"
+    elif "light blue" in dlow or "turquoise" in dlow:
+        emoji = "🩵"
+    elif "blue" in dlow:
+        emoji = "🔵"
+    elif "maroon" in dlow or "red" in dlow:
+        emoji = "❤️"
+    elif "black" in dlow:
+        emoji = "⚫"
+    elif "grey" in dlow or "gray" in dlow:
+        emoji = "🩶"
+    elif "green" in dlow:
+        emoji = "🟢"
+    elif "yellow" in dlow:
+        emoji = "🟡"
+    elif "silver" in dlow or "white" in dlow:
+        emoji = "⚪"
+    else:
+        emoji = "⌚"
+
+    store = "hmtwatches.store" if "hmtwatches.store" in result.url else "hmtwatches.in"
+    stock_badge = f" ({result.stock_qty} left)" if result.stock_qty is not None else ""
+    stock_val = f"{result.stock_qty} units" if result.stock_qty is not None else "Available"
+
+    caption = (
+        f"{emoji} <b>{_html.escape(dial)} • {series}{stock_badge}</b>\n\n"
+        f"📦 <b>Product:</b> {_html.escape(clean_name)}\n"
+        f"💰 <b>Price:</b> {_html.escape(result.price)}\n"
+        f"📊 <b>Total Stock:</b> {stock_val}\n"
+        f"⌚ <b>Series:</b> {series}\n"
+        f"🕒 <b>Detected:</b> {now_ist}\n"
+        f"✅ <b>In stock:</b> Available\n"
+        f"🌐 <b>Website:</b> {store}"
     )
-    
+
+    reply_markup = {
+        "inline_keyboard": [
+            [{"text": "🛒 Buy Now", "url": result.url}]
+        ]
+    }
+
+    if result.image_url:
+        try:
+            resp = httpx.post(
+                f"https://api.telegram.org/bot{token}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": result.image_url,
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                    "reply_markup": reply_markup,
+                },
+                timeout=15.0,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return
+        except Exception:
+            pass
+
     resp = httpx.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": message},
+        json={
+            "chat_id": chat_id,
+            "text": caption,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
+        },
         timeout=15.0,
     )
     resp.raise_for_status()
