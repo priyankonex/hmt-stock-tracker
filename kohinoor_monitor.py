@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import os
 import random
@@ -43,6 +44,7 @@ _HMT_IN_BACKOFF_UNTIL = 0.0
 _LIVE_STATS: dict = {
     "started_at": time.time(),
     "last_scan_ist": "Starting up...",
+    "last_scan_secs": 0.0,
     "in_pages": 0,
     "store_pages": 0,
     "in_stock": 0,
@@ -70,7 +72,7 @@ def send_telegram_notice(text: str) -> None:
     try:
         httpx.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
+            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
             timeout=15.0,
         )
     except httpx.HTTPError as exc:
@@ -161,25 +163,34 @@ async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]
     return watches
 
 
-def _extract_html_meta(html: str) -> tuple[int | None, str | None]:
-    """Extracts exact unit count (prodQty) and og:image from a product page's HTML."""
+def _extract_html_meta(page_html: str) -> tuple[int | None, str | None]:
+    """Extracts exact unit count (prodQty) and hero product photo from a product page's HTML."""
     qty = None
-    m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', html)
+    m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', page_html)
     if m:
         qty = int(m.group(1))
+
     img = None
     og_m = re.search(
         r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-        html,
+        page_html,
         re.I,
     )
     if og_m:
         img = urljoin(BASE_URL, og_m.group(1).strip())
+    else:
+        hero_m = re.search(
+            r'https?://www\.hmtwatches\.in/storage/app/public/image/all_images/[a-zA-Z0-9_.-]+\.(?:jpg|jpeg|png|webp)',
+            page_html,
+            re.I,
+        )
+        if hero_m:
+            img = hero_m.group(0)
     return qty, img
 
 
 async def fetch_html_meta(client: httpx.AsyncClient, url: str) -> tuple[int | None, str | None]:
-    """Reads exact unit count (prodQty) and product photo (og:image) in one request."""
+    """Reads exact unit count (prodQty) and product photo in one request."""
     try:
         sep = "&" if "?" in url else "?"
         resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=5.0)
@@ -199,7 +210,7 @@ async def fetch_html_qty(client: httpx.AsyncClient, url: str) -> int | None:
 async def check_one_async(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, product: dict
 ) -> monitor.CheckResult:
-    """Checks HTML product page directly (bypasses /product_view 429 limit) + parses prodQty in 1 request."""
+    """Checks HTML product page directly (bypasses /product_view 429 limit) + parses prodQty & photo."""
     global _HMT_IN_BACKOFF_UNTIL
 
     async with sem:
@@ -223,7 +234,6 @@ async def check_one_async(
                 if resp.status_code != 200:
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
 
-                # Detect unpublished product pages that 302-redirect back to the homepage
                 final_clean = str(resp.url).split("?")[0].rstrip("/")
                 if final_clean == BASE_URL.rstrip("/"):
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
@@ -297,21 +307,60 @@ async def check_hmt_store(
     return results
 
 
+def _dial_emoji(name: str) -> str:
+    low = name.lower()
+    if "dark blue" in low:
+        return "🔵"
+    if "light blue" in low or "turquoise" in low:
+        return "🩵"
+    if "pink" in low:
+        return "🩷"
+    if "yellow" in low:
+        return "🟡"
+    if "maroon" in low:
+        return "🍷"
+    if "green" in low:
+        return "🟢"
+    if "black" in low:
+        return "⚫"
+    if "silver" in low:
+        return "⚪"
+    if "grey" in low or "gray" in low:
+        return "🔘"
+    if "sunray blue" in low:
+        return "🔵"
+    return "⌚"
+
+
 def _short_watch_name(pid: str, name: str = "") -> str:
     label = name or re.sub(r"^product-\d+-", "", pid).replace("-", " ").title()
-    label = re.sub(r"^HMT\s+Kohinoor\s+Quartz\s+B1\s+", "Kohinoor ", label, flags=re.I)
+    label = re.sub(r"^HMT\s+Kohinoor\s+Quartz\s+B1\s+", "", label, flags=re.I)
+    label = re.sub(r"^HMT\s+Kohinoor\s+Quartz\s+B\s+", "", label, flags=re.I)
     label = re.sub(r"^HMT\s+Tareeq\s+Quartz\s+", "Tareeq ", label, flags=re.I)
     return label.strip()
 
 
-def _format_qty(ev: dict) -> str:
+def _compact_ist(ist_str: str) -> str:
+    """Converts '21 Dec 2026, 01:39 PM IST' -> '21 Dec, 01:39 PM'."""
+    return re.sub(r"\s+20\d{2},", ",", ist_str).replace(" IST", "").strip()
+
+
+def _format_qty_html(ev: dict) -> str:
     qty = ev.get("qty")
     note = ev.get("note")
     if qty is not None:
-        return f"{qty}u"
+        return f"<b>{qty}u</b>"
     if note:
-        return note
-    return "n/a"
+        return f"<i>{html.escape(str(note))}</i>"
+    return "<i>n/a</i>"
+
+
+def _is_peak_now() -> bool:
+    now_ist = monitor.datetime.now(monitor.IST)
+    minutes = now_ist.hour * 60 + now_ist.minute
+    in_morning_peak = (8 * 60 + 45) <= minutes <= (14 * 60 + 45)
+    in_evening_peak = (17 * 60 + 45) <= minutes <= (20 * 60 + 30)
+    return in_morning_peak or in_evening_peak
 
 
 def build_history_message(query: str = "") -> str:
@@ -326,7 +375,7 @@ def build_history_message(query: str = "") -> str:
         records.append((pid, name, hist))
 
     if not records:
-        return "No restock history recorded yet."
+        return "<b>📊 HMT Restock History</b>\nNo restocks recorded yet."
 
     q = query.strip().lower()
     if q:
@@ -337,46 +386,88 @@ def build_history_message(query: str = "") -> str:
             if all(t in name.lower() or t in pid.lower() for t in tokens)
         ]
         if not matches:
-            return f"No restock history matched '{query.strip()}'. Send /history to see all dials."
+            return (
+                f"No history matched <b>{html.escape(query.strip())}</b>.\n"
+                f"Send /history to see all dials."
+            )
 
         blocks = []
         for pid, name, hist in matches:
-            short = _short_watch_name(pid, name)
+            short = html.escape(_short_watch_name(pid, name))
+            emoji = _dial_emoji(name)
             ordered = sorted(hist, key=lambda e: e.get("ts", 0), reverse=True)
-            lines = [f"{short} ({len(ordered)} drops):"]
+            lines = [f"{emoji} <b>{short}</b> <i>({len(ordered)} drops)</i>\n"]
             for ev in ordered[:15]:
-                lines.append(f"  • {ev.get('ist', 'Unknown')} — {_format_qty(ev)}")
+                ts_clean = html.escape(ev.get("ist", "Unknown").replace(" IST", "").replace(", ", " • "))
+                lines.append(f"<code>{ts_clean}</code> — {_format_qty_html(ev)}")
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)
 
     records.sort(key=lambda r: max((e.get("ts", 0) for e in r[2]), default=0), reverse=True)
     total_drops = sum(len(r[2]) for r in records)
-    lines = [f"HMT Restock History ({total_drops} drops across {len(records)} dials):\n"]
+    lines = [f"<b>📊 HMT Restock History</b> <i>({total_drops} drops • {len(records)} dials)</i>\n"]
     for pid, name, hist in records:
-        short = _short_watch_name(pid, name)
+        short = html.escape(_short_watch_name(pid, name))
+        emoji = _dial_emoji(name)
         latest = max(hist, key=lambda e: e.get("ts", 0))
+        when = html.escape(_compact_ist(latest.get("ist", "Unknown")))
         lines.append(
-            f"• {short} — {len(hist)}x\n"
-            f"  Last: {latest.get('ist', 'Unknown')} ({_format_qty(latest)})"
+            f"{emoji} <b>{short}</b> — <code>{len(hist)}x</code>\n"
+            f"   └ {when} • {_format_qty_html(latest)}"
         )
-    lines.append("\nTip: Send /history dark blue (or pink, grey, yellow...) for full timestamps.")
+    lines.append(
+        "\n<i>Peak windows: 11:45 AM–2:30 PM &amp; 5:15–7:55 PM IST</i>\n"
+        "<i>Details:</i> <code>/history dark blue</code>"
+    )
+    return "\n".join(lines)
+
+
+def build_list_message() -> str:
+    names = _LIVE_STATS["tracked_names"]
+    if not names:
+        return "First scan is still in progress—try /list again in 20 seconds."
+    in_names = [n for n in names if "[hmtwatches.store]" not in n]
+    store_names = [n.replace(" [hmtwatches.store]", "") for n in names if "[hmtwatches.store]" in n]
+
+    lines = [f"<b>⌚ Tracked Watches ({len(names)})</b>\n"]
+    if in_names:
+        lines.append(f"<b><code>hmtwatches.in</code> ({len(in_names)})</b>")
+        for n in in_names:
+            lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+    if store_names:
+        lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_names)})</b>")
+        for n in store_names:
+            lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
     return "\n".join(lines)
 
 
 def build_status_message() -> str:
     uptime_mins = int((time.time() - _LIVE_STATS["started_at"]) // 60)
     hours, mins = divmod(uptime_mins, 60)
-    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s left)"
+    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
     total_unique = _LIVE_STATS["in_pages"] + _LIVE_STATS["store_pages"]
+    peak = _is_peak_now()
+    mode_label = (
+        f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
+        if peak
+        else f"🌙 Off-Peak ({os.getenv('POLL_SECONDS', '30')}s rest)"
+    )
+    scan_secs = _LIVE_STATS.get("last_scan_secs", 0.0)
+    scan_dur = f" ({scan_secs:.1f}s)" if scan_secs > 0 else ""
+    last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
+    in_stock = _LIVE_STATS["in_stock"]
+    stock_badge = f"<b>🔥 {in_stock} LIVE</b>" if in_stock > 0 else "0"
+
     return (
-        f"HMT Tracker Status: RUNNING\n"
-        f"Uptime: {hours}h {mins}m\n"
-        f"Unique watches tracked: {total_unique}\n"
-        f"  • hmtwatches.in: {_LIVE_STATS['in_pages']} Quartz ({in_ok})\n"
-        f"  • hmtwatches.store: {_LIVE_STATS['store_pages']} Quartz (OK)\n"
-        f"In stock right now: {_LIVE_STATS['in_stock']}\n"
-        f"Last scan: {_LIVE_STATS['last_scan_ist']}\n\n"
-        f"Tips: /list for tracked watches | /history for past drops."
+        f"<b>🟢 HMT Tracker • Running</b>\n\n"
+        f"<b>Uptime:</b> {hours}h {mins}m\n"
+        f"<b>Mode:</b> {mode_label}\n"
+        f"<b>Last Scan:</b> {last_scan} IST{scan_dur}\n\n"
+        f"<b>Stores ({total_unique} watches)</b>\n"
+        f"• <code>hmtwatches.in</code> — {_LIVE_STATS['in_pages']} Quartz ({in_ok})\n"
+        f"• <code>hmtwatches.store</code> — {_LIVE_STATS['store_pages']} Quartz (OK)\n"
+        f"• <b>In Stock Now:</b> {stock_badge}\n\n"
+        f"<i>Commands:</i> /list • /history"
     )
 
 
@@ -413,12 +504,7 @@ async def telegram_command_listener() -> None:
                     if text.startswith("/status"):
                         reply = build_status_message()
                     elif text.startswith("/list"):
-                        names = _LIVE_STATS["tracked_names"]
-                        if names:
-                            lines = [f"{i}. {n}" for i, n in enumerate(names, 1)]
-                            reply = f"Tracking {len(names)} unique watches:\n\n" + "\n".join(lines)
-                        else:
-                            reply = "First scan is still in progress—try /list again in 30 seconds."
+                        reply = build_list_message()
                     elif text.startswith("/history"):
                         parts = raw_text.split(None, 1)
                         query = parts[1] if len(parts) > 1 else ""
@@ -428,7 +514,12 @@ async def telegram_command_listener() -> None:
 
                     await client.post(
                         f"{api_base}/sendMessage",
-                        json={"chat_id": my_chat_id, "text": reply},
+                        json={
+                            "chat_id": my_chat_id,
+                            "text": reply,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True,
+                        },
                         timeout=15.0,
                     )
             except Exception as exc:
@@ -448,6 +539,7 @@ def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
 
 
 async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = None) -> bool:
+    cycle_t0 = time.time()
     state = load_state()
     items = state.setdefault("items", {})
     baseline_done = state.get("_baseline_done", False)
@@ -551,6 +643,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     _LIVE_STATS["store_pages"] = len(store_results)
     _LIVE_STATS["in_stock"] = sum(1 for r in valid_results if r.status == "in_stock")
     _LIVE_STATS["last_scan_ist"] = monitor.datetime.now(monitor.IST).strftime("%d %b %Y, %I:%M:%S %p IST")
+    _LIVE_STATS["last_scan_secs"] = round(time.time() - cycle_t0, 1)
     _LIVE_STATS["tracked_names"] = [r.name for r in valid_results]
 
     if not valid_results:
@@ -574,12 +667,7 @@ def run_collection_cycle() -> bool:
 
 
 def get_poll_interval() -> float:
-    now_ist = monitor.datetime.now(monitor.IST)
-    minutes = now_ist.hour * 60 + now_ist.minute
-    in_morning_peak = (8 * 60 + 45) <= minutes <= (14 * 60 + 45)
-    in_evening_peak = (17 * 60 + 45) <= minutes <= (20 * 60 + 30)
-
-    if in_morning_peak or in_evening_peak:
+    if _is_peak_now():
         base = int(os.getenv("PEAK_POLL_SECONDS", "10"))
     else:
         base = int(os.getenv("POLL_SECONDS", "30"))
