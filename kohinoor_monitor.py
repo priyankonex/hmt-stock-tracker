@@ -36,7 +36,7 @@ PER_PAGE_STAGGER_SECONDS = 1.0  # Proven 12/12 PASS in 13.8s; ~24s peak cycle (5
 DISCOVERY_TTL_SECONDS = 1800    # Refresh URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
 RATE_LIMIT_COOLDOWN = 300
-MAX_HISTORY_PER_ITEM = 50
+MAX_HISTORY_PER_ITEM = 100
 
 _DISCOVERY_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _SITEMAP_CACHE: tuple[float, str] = (0.0, "")
@@ -341,8 +341,8 @@ def _short_watch_name(pid: str, name: str = "") -> str:
 
 
 def _compact_ist(ist_str: str) -> str:
-    """Converts '21 Dec 2026, 01:39 PM IST' -> '21 Dec, 01:39 PM'."""
-    return re.sub(r"\s+20\d{2},", ",", ist_str).replace(" IST", "").strip()
+    """Converts '21 Dec 2026, 01:39 PM IST' -> '21 Dec, 01:39 PM' (keeps date-only clean)."""
+    return re.sub(r"\s+20\d{2}(?=,|$)", "", ist_str).replace(" IST", "").strip()
 
 
 def _format_qty_html(ev: dict) -> str:
@@ -360,7 +360,7 @@ def _is_peak_now() -> bool:
     now_ist = monitor.datetime.now(monitor.IST)
     minutes = now_ist.hour * 60 + now_ist.minute
     in_morning_peak = (8 * 60 + 45) <= minutes <= (14 * 60 + 45)
-    in_evening_peak = (17 * 60 + 45) <= minutes <= (20 * 60 + 30)
+    in_evening_peak = (16 * 60) <= minutes <= (21 * 60 + 15)
     return in_morning_peak or in_evening_peak
 
 
@@ -418,7 +418,7 @@ def build_history_message(query: str = "") -> str:
             f"   └ {when} • {_format_qty_html(latest)}\n"
         )
     lines.append(
-        "<i>Peak windows: 11:45 AM–2:30 PM &amp; 5:15–7:55 PM IST</i>\n"
+        "<i>Peak windows: 9:30 AM–2:30 PM &amp; 4:10–9:00 PM IST</i>\n"
         "<i>Details:</i> <code>/history dark blue</code>"
     )
     return "\n".join(lines)
