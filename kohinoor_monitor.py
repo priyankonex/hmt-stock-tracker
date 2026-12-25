@@ -164,28 +164,21 @@ async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]
 
 
 def _extract_html_meta(page_html: str) -> tuple[int | None, str | None]:
-    """Extracts exact unit count (prodQty) and hero product photo from a product page's HTML."""
+    """Extracts exact unit count (prodQty) and hero product photo (.gc-start) from HTML."""
     qty = None
     m = re.search(r'prodQty\s*=\s*parseInt\(\s*["\'](\d+)["\']\s*\)', page_html)
     if m:
         qty = int(m.group(1))
 
     img = None
-    og_m = re.search(
-        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-        page_html,
-        re.I,
-    )
-    if og_m:
-        img = urljoin(BASE_URL, og_m.group(1).strip())
+    soup = BeautifulSoup(page_html, "lxml")
+    gallery_img = soup.select_one(".gc-start img[src]")
+    if gallery_img and gallery_img.get("src"):
+        img = urljoin(BASE_URL, gallery_img["src"].strip())
     else:
-        hero_m = re.search(
-            r'https?://www\.hmtwatches\.in/storage/app/public/image/all_images/[a-zA-Z0-9_.-]+\.(?:jpg|jpeg|png|webp)',
-            page_html,
-            re.I,
-        )
-        if hero_m:
-            img = hero_m.group(0)
+        og = soup.select_one('meta[property="og:image"]')
+        if og and og.get("content"):
+            img = urljoin(BASE_URL, og["content"].strip())
     return qty, img
 
 
@@ -356,6 +349,15 @@ def _format_qty_html(ev: dict) -> str:
     return "<i>qty n/a</i>"
 
 
+def _is_sleep_now() -> bool:
+    start_h = int(os.getenv("SLEEP_START_HOUR", "23"))
+    end_h = int(os.getenv("SLEEP_END_HOUR", "8"))
+    hour = monitor.datetime.now(monitor.IST).hour
+    if start_h > end_h:
+        return hour >= start_h or hour < end_h
+    return start_h <= hour < end_h
+
+
 def _is_peak_now() -> bool:
     now_ist = monitor.datetime.now(monitor.IST)
     minutes = now_ist.hour * 60 + now_ist.minute
@@ -448,12 +450,18 @@ def build_status_message() -> str:
     hours, mins = divmod(uptime_mins, 60)
     in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
     total_unique = _LIVE_STATS["in_pages"] + _LIVE_STATS["store_pages"]
+    sleeping = _is_sleep_now()
     peak = _is_peak_now()
-    mode_label = (
-        f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
-        if peak
-        else f"🌙 Off-Peak ({os.getenv('POLL_SECONDS', '30')}s rest)"
-    )
+    if sleeping:
+        header = "<b>😴 HMT Tracker • Sleeping</b>"
+        mode_label = "🌙 Sleep Mode (resumes 8:00 AM IST)"
+    else:
+        header = "<b>🟢 HMT Tracker • Running</b>"
+        mode_label = (
+            f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
+            if peak
+            else f"🌤️ Off-Peak ({os.getenv('POLL_SECONDS', '30')}s rest)"
+        )
     scan_secs = _LIVE_STATS.get("last_scan_secs", 0.0)
     scan_dur = f" ({scan_secs:.1f}s)" if scan_secs > 0 else ""
     last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
@@ -461,7 +469,7 @@ def build_status_message() -> str:
     stock_badge = f"<b>🔥 {in_stock} LIVE</b>" if in_stock > 0 else "0"
 
     return (
-        f"<b>🟢 HMT Tracker • Running</b>\n\n"
+        f"{header}\n\n"
         f"<b>Uptime:</b> {hours}h {mins}m\n"
         f"<b>Mode:</b> {mode_label}\n"
         f"<b>Last Scan:</b> {last_scan} IST{scan_dur}\n\n"
@@ -685,9 +693,23 @@ async def main_loop_async() -> None:
         cmd_task = asyncio.create_task(telegram_command_listener())
 
     # Persistent HTTP/TLS client reuses connections & cookies -> much faster
+    was_sleeping = False
     async with httpx.AsyncClient(http2=True, follow_redirects=True) as shared_client:
         try:
             while True:
+                if os.getenv("LOOP") == "1" and _is_sleep_now():
+                    if not was_sleeping:
+                        print("[sleep] Overnight sleep mode active (11:00 PM–8:00 AM IST) — pausing scans.")
+                        was_sleeping = True
+                    if deadline and (time.time() + 60.0) >= deadline:
+                        break
+                    await asyncio.sleep(60.0)
+                    continue
+
+                if was_sleeping:
+                    print("[sleep] 8:00 AM IST reached — waking up and resuming scans.")
+                    was_sleeping = False
+
                 healthy = await run_collection_cycle_async(shared_client)
                 if os.getenv("LOOP") != "1":
                     break
