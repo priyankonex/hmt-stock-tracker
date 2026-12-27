@@ -56,6 +56,7 @@ SEED_DATA = [
             ("25 Nov 2026, 04:11 PM IST", None, None),
             ("19 Dec 2026, 05:18 PM IST", None, "missed"),
             ("21 Dec 2026, 01:45 PM IST", 75, None),
+            ("24 Dec 2026, 02:12 PM IST", 1, None),
         ],
     ),
     (
@@ -101,6 +102,7 @@ SEED_DATA = [
             ("19 Dec 2026, 07:49 PM IST", 50, None),
             ("21 Dec 2026, 11:48 AM IST", 10, None),
             ("21 Dec 2026, 01:39 PM IST", 85, None),
+            ("24 Dec 2026, 02:11 PM IST", 2, None),
         ],
     ),
     (
@@ -116,6 +118,8 @@ SEED_DATA = [
             ("21 Dec 2026, 01:57 PM IST", 1, None),
             ("21 Dec 2026, 02:02 PM IST", None, None),
             ("22 Dec 2026", None, "2026 log"),
+            ("23 Dec 2026, 02:00 PM IST", 10, None),
+            ("24 Dec 2026, 02:12 PM IST", 1, None),
         ],
     ),
     (
