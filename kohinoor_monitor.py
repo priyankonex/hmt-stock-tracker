@@ -79,6 +79,22 @@ def send_telegram_notice(text: str) -> None:
         print(f"Notice send failed: {exc}")
 
 
+def _init_hmt_cookies(client: httpx.AsyncClient) -> None:
+    """Pre-seeds known HMT JS gate cookies so requests bypass the reload stub."""
+    client.cookies.set("hmt_ok", "1", domain="www.hmtwatches.in", path="/")
+
+
+def _apply_js_cookie_challenge(client: httpx.AsyncClient, page_html: str) -> bool:
+    """Detects tiny JS document.cookie reload stubs (e.g. hmt_ok=1) and applies them dynamically."""
+    if len(page_html) > 2000 or "document.cookie" not in page_html:
+        return False
+    matched = False
+    for key, val in re.findall(r'document\.cookie\s*=\s*["\']([^=;\s"\']+)=([^;"\']*)', page_html):
+        client.cookies.set(key, val, domain="www.hmtwatches.in", path="/")
+        matched = True
+    return matched
+
+
 async def fetch_sitemap_cached(client: httpx.AsyncClient) -> str:
     """Fetches hmtwatches.in sitemap.xml once per DISCOVERY_TTL_SECONDS across all keywords."""
     global _SITEMAP_CACHE
@@ -225,6 +241,12 @@ async def check_one_async(
                 if resp.status_code == 404:
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
                 if resp.status_code != 200:
+                    return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
+
+                if _apply_js_cookie_challenge(client, resp.text):
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                        continue
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
 
                 final_clean = str(resp.url).split("?")[0].rstrip("/")
@@ -628,6 +650,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
 
     own_client = shared_client is None
     client = shared_client or httpx.AsyncClient(http2=True, follow_redirects=True)
+    _init_hmt_cookies(client)
     try:
         (in_results, in_valid_count), store_results = await asyncio.gather(
             scan_hmt_in(client),
@@ -695,6 +718,7 @@ async def main_loop_async() -> None:
     # Persistent HTTP/TLS client reuses connections & cookies -> much faster
     was_sleeping = False
     async with httpx.AsyncClient(http2=True, follow_redirects=True) as shared_client:
+        _init_hmt_cookies(shared_client)
         try:
             while True:
                 if os.getenv("LOOP") == "1" and _is_sleep_now():
