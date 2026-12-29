@@ -173,6 +173,47 @@ def check_stock(client: httpx.Client, product: dict) -> CheckResult:
         return CheckResult(product["id"], product["name"], product["url"], "unknown")
 
 
+def _send_telegram_card(
+    token: str,
+    target_chat_id: str,
+    caption: str,
+    reply_markup: dict,
+    image_url: str | None = None,
+) -> None:
+    if image_url:
+        try:
+            resp = httpx.post(
+                f"https://api.telegram.org/bot{token}/sendPhoto",
+                json={
+                    "chat_id": target_chat_id,
+                    "photo": image_url,
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                    "reply_markup": reply_markup,
+                },
+                timeout=15.0,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return
+        except Exception:
+            pass
+
+    resp = httpx.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={
+            "chat_id": target_chat_id,
+            "text": caption,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
+        },
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    if not resp.json().get("ok"):
+        raise RuntimeError(f"Telegram API rejected message: {resp.text}")
+
+
 def send_telegram(result: CheckResult) -> None:
     import html as _html
     import re as _re
@@ -221,7 +262,11 @@ def send_telegram(result: CheckResult) -> None:
 
     store = "hmtwatches.store" if "hmtwatches.store" in result.url else "hmtwatches.in"
     stock_badge = f" ({result.stock_qty} left)" if result.stock_qty is not None else ""
-    stock_val = f"{result.stock_qty} units" if result.stock_qty is not None else "Available"
+    if result.stock_qty is not None:
+        unit_word = "unit" if result.stock_qty == 1 else "units"
+        stock_val = f"{result.stock_qty} {unit_word}"
+    else:
+        stock_val = "Available"
 
     caption = (
         f"{emoji} <b>{_html.escape(dial)} • {series}{stock_badge}</b>\n\n"
@@ -240,38 +285,19 @@ def send_telegram(result: CheckResult) -> None:
         ]
     }
 
-    if result.image_url:
-        try:
-            resp = httpx.post(
-                f"https://api.telegram.org/bot{token}/sendPhoto",
-                json={
-                    "chat_id": chat_id,
-                    "photo": result.image_url,
-                    "caption": caption,
-                    "parse_mode": "HTML",
-                    "reply_markup": reply_markup,
-                },
-                timeout=15.0,
-            )
-            if resp.status_code == 200 and resp.json().get("ok"):
-                return
-        except Exception:
-            pass
+    # 1. Always deliver to your private admin DM first (raises on error so retry works)
+    _send_telegram_card(token, chat_id, caption, reply_markup, result.image_url)
 
-    resp = httpx.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": caption,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": reply_markup,
-        },
-        timeout=15.0,
-    )
-    resp.raise_for_status()
-    if not resp.json().get("ok"):
-        raise RuntimeError(f"Telegram API rejected message: {resp.text}")
+    # 2. Optionally broadcast to public/private Telegram channel(s) in TELEGRAM_CHANNEL_ID
+    raw_channels = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+    if raw_channels:
+        for ch in [c.strip() for c in raw_channels.split(",") if c.strip()]:
+            if ch == str(chat_id).strip():
+                continue
+            try:
+                _send_telegram_card(token, ch, caption, reply_markup, result.image_url)
+            except Exception as exc:
+                print(f"  [telegram-channel] Broadcast failed for {ch}: {exc}")
 
 
 def run_once() -> None:
