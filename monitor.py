@@ -29,6 +29,21 @@ HEADERS = {
 CHALLENGE_WORDS = ("captcha", "verify you are human", "access denied", "cloudflare")
 NEGATIVE_PHRASES = ("out of stock", "sold out", "currently unavailable", "coming soon", "notify me")
 
+SERIES_MAP = (
+    ("kohinoor", "Kohinoor"),
+    ("tareeq", "Tareeq"),
+    ("himalaya", "Himalaya"),
+    ("janata", "Janata"),
+    ("pilot", "Pilot"),
+    ("vijay", "Vijay"),
+    ("stellar", "Stellar"),
+    ("sangam", "Sangam"),
+    ("kedar", "Kedar"),
+    ("gandaberunda", "Gandaberunda"),
+    ("kannadiga", "Kannadiga"),
+    ("roman", "Roman"),
+)
+
 
 @dataclass
 class CheckResult:
@@ -145,6 +160,8 @@ def parse_html(html_text: str, product: dict) -> CheckResult:
 
 
 def fetch_page(client: httpx.Client, url: str) -> httpx.Response:
+    if "hmtwatches.in" in url:
+        return client.get(url, headers=HEADERS, timeout=15.0)
     sep = "&" if "?" in url else "?"
     return client.get(f"{url}{sep}_t={int(time.time())}", headers=HEADERS, timeout=15.0)
 
@@ -171,6 +188,63 @@ def check_stock(client: httpx.Client, product: dict) -> CheckResult:
     except httpx.HTTPError as exc:
         print(f"[{product['id']}] Network error: {exc}")
         return CheckResult(product["id"], product["name"], product["url"], "unknown")
+
+
+def detect_series_and_movement(name: str, url: str = "") -> tuple[str, str | None, str]:
+    """Returns (series, movement, clean_dial) for Telegram cards and lists."""
+    clean_name = re.sub(r"\s*\[hmtwatches\.store\]", "", name, flags=re.I).strip()
+    low = f"{clean_name} {url}".lower()
+
+    series = "HMT"
+    for key, label in SERIES_MAP:
+        if key in low:
+            series = label
+            break
+
+    movement: str | None = None
+    if re.search(r"\bautomatic\b|\bauto\b|\bdass\b|\bdasl\b|\bnass\b", low) or series in ("Stellar", "Kedar"):
+        movement = "Automatic"
+    elif re.search(r"\bquartz\b|\bqtz\b|\bmgss\b|\bb1\b", low) or series in ("Sangam", "Gandaberunda", "Kannadiga"):
+        movement = "Quartz"
+
+    series_pattern = "|".join(re.escape(k) for k, _ in SERIES_MAP)
+    dial = re.sub(
+        rf"^hmt\s+(?:men'?s\s+|women'?s\s+|gents\s+|ladies\s+)?(?:{series_pattern})\s*"
+        r"(?:quartz|automatic)?\s*(?:b1|b)?\s*",
+        "",
+        clean_name,
+        flags=re.I,
+    ).strip()
+    if not dial:
+        dial = movement or series
+    return series, movement, dial
+
+
+def dial_emoji(text: str) -> str:
+    low = text.lower()
+    if "pink" in low:
+        return "🩷"
+    if "light blue" in low or "turquoise" in low or "tiffany" in low:
+        return "🩵"
+    if "blue" in low:
+        return "🔵"
+    if "maroon" in low or "red" in low:
+        return "❤️"
+    if "black" in low:
+        return "⚫"
+    if "grey" in low or "gray" in low:
+        return "🩶"
+    if "green" in low:
+        return "🟢"
+    if "yellow" in low or "gold" in low:
+        return "🟡"
+    if "saffron" in low or "orange" in low:
+        return "🟠"
+    if "brown" in low:
+        return "🟤"
+    if "silver" in low or "white" in low:
+        return "⚪"
+    return "⌚"
 
 
 def _send_telegram_card(
@@ -214,53 +288,16 @@ def _send_telegram_card(
         raise RuntimeError(f"Telegram API rejected message: {resp.text}")
 
 
-def send_telegram(result: CheckResult) -> None:
+def format_telegram_caption(result: CheckResult, now_ist: str | None = None) -> str:
     import html as _html
-    import re as _re
 
-    token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
-    now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
-
-    clean_name = _re.sub(r"\s*\[hmtwatches\.store\]", "", result.name, flags=_re.I).strip()
-    low = clean_name.lower()
-    if "kohinoor" in low:
-        series = "Kohinoor"
-    elif "tareeq" in low:
-        series = "Tareeq"
-    else:
-        series = "HMT"
-
-    dial = _re.sub(
-        r"^hmt\s+(?:kohinoor|tareeq)\s+quartz\s*(?:b1|b)?\s*",
-        "",
-        clean_name,
-        flags=_re.I,
-    ).strip() or "Quartz"
-
-    dlow = dial.lower()
-    if "pink" in dlow:
-        emoji = "🩷"
-    elif "light blue" in dlow or "turquoise" in dlow:
-        emoji = "🩵"
-    elif "blue" in dlow:
-        emoji = "🔵"
-    elif "maroon" in dlow or "red" in dlow:
-        emoji = "❤️"
-    elif "black" in dlow:
-        emoji = "⚫"
-    elif "grey" in dlow or "gray" in dlow:
-        emoji = "🩶"
-    elif "green" in dlow:
-        emoji = "🟢"
-    elif "yellow" in dlow:
-        emoji = "🟡"
-    elif "silver" in dlow or "white" in dlow:
-        emoji = "⚪"
-    else:
-        emoji = "⌚"
+    now_str = now_ist or datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
+    clean_name = re.sub(r"\s*\[hmtwatches\.store\]", "", result.name, flags=re.I).strip()
+    series, movement, dial = detect_series_and_movement(result.name, result.url)
+    emoji = dial_emoji(f"{dial} {clean_name}")
 
     store = "hmtwatches.store" if "hmtwatches.store" in result.url else "hmtwatches.in"
+    move_tag = f" [{movement}]" if movement else ""
     stock_badge = f" ({result.stock_qty} left)" if result.stock_qty is not None else ""
     if result.stock_qty is not None:
         unit_word = "unit" if result.stock_qty == 1 else "units"
@@ -268,16 +305,33 @@ def send_telegram(result: CheckResult) -> None:
     else:
         stock_val = "Available"
 
-    caption = (
-        f"{emoji} <b>{_html.escape(dial)} • {series}{stock_badge}</b>\n\n"
-        f"📦 <b>Product:</b> {_html.escape(clean_name)}\n"
-        f"💰 <b>Price:</b> {_html.escape(result.price)}\n"
-        f"📊 <b>Total Stock:</b> {stock_val}\n"
-        f"⌚ <b>Series:</b> {series}\n"
-        f"🕒 <b>Detected:</b> {now_ist}\n"
-        f"✅ <b>In stock:</b> Available\n"
-        f"🌐 <b>Website:</b> {store}"
+    title_core = (
+        f"{series}{move_tag}"
+        if (not dial or dial.lower() in (series.lower(), (movement or "").lower()))
+        else f"{dial} • {series}{move_tag}"
     )
+    lines = [
+        f"{emoji} <b>{_html.escape(title_core)}{stock_badge}</b>",
+        "",
+        f"📦 <b>Product:</b> {_html.escape(clean_name)}",
+        f"💰 <b>Price:</b> {_html.escape(result.price)}",
+        f"📊 <b>Total Stock:</b> {stock_val}",
+        f"⌚ <b>Series:</b> {series}",
+    ]
+    if movement:
+        lines.append(f"⚙️ <b>Movement:</b> {movement}")
+    lines.extend([
+        f"🕒 <b>Detected:</b> {now_str}",
+        "✅ <b>In stock:</b> Available",
+        f"🌐 <b>Website:</b> {store}",
+    ])
+    return "\n".join(lines)
+
+
+def send_telegram(result: CheckResult) -> None:
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    caption = format_telegram_caption(result)
 
     reply_markup = {
         "inline_keyboard": [

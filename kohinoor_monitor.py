@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -27,34 +28,65 @@ STORE_PAGES = [
     ("store-quartz-b-grey", "HMT Kohinoor Quartz B Grey [hmtwatches.store]", "https://www.hmtwatches.store/product/a2c92e96-d388-4922-bcfe-8d6b58af7589", "₹2899"),
     ("store-quartz-b-kannada-black", "HMT Kohinoor Quartz B Kannada Black [hmtwatches.store]", "https://www.hmtwatches.store/product/362eae8f-3ea9-41a4-a88b-2fea72d738e2", "₹2899"),
     ("store-tareeq-quartz", "HMT Tareeq Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/6a41455b-5f12-4ee9-bec2-185c45f1d569", "₹2499"),
+    ("store-gandaberunda", "HMT Gandaberunda [hmtwatches.store]", "https://www.hmtwatches.store/product/ae83a55f-5649-4522-a719-839d6abae720", "₹2499"),
 ]
-SEARCH_KEYWORDS = ["kohinoor", "tareeq"]
+
+# v3.0 Fast Lane vs. Round-Robin Slow Lane configuration
+FAST_KEYWORDS = (
+    "kohinoor",
+    "tareeq",
+    "himalaya",
+    "janata",
+    "pilot",
+    "vijay",
+    "roman",
+)
+SLOW_KEYWORDS = (
+    "kedar",
+    "gandaberunda",
+    "kannadiga",
+)
+# Filtered lines split cleanly between Fast Lane (hype variants) and Slow Lane (secondary variants)
+STELLAR_FAST_TOKENS = ("dass-04", "dasl-04", "open-heart", "turquoise", "tiffany")
+STELLAR_SLOW_TOKENS = ("maroon", "red")
+SANGAM_FAST_TOKENS = ("white", "turquoise", "tiffany", "blue", "black")
+# Only run backup /search_products for core flagship lines (sitemap.xml already covers all models)
+SEARCH_BACKUP_KEYWORDS = ("kohinoor", "tareeq")
+
+SCHEMA_VERSION = 3
 STATE_FILE = Path("kohinoor_state.json")
 MAX_CONCURRENCY = 1
 STORE_CONCURRENCY = 4
-PER_PAGE_STAGGER_SECONDS = 1.0  # Proven 12/12 PASS in 13.8s; ~24s peak cycle (5x safety margin vs 0.2s)
-DISCOVERY_TTL_SECONDS = 1800    # Refresh URL list every 30 minutes
+PER_PAGE_STAGGER_SECONDS = float(os.getenv("PER_PAGE_STAGGER_SECONDS", "0.5"))
+SLOW_LANE_BATCH_SIZE = int(os.getenv("SLOW_LANE_BATCH_SIZE", "8"))
+DISCOVERY_TTL_SECONDS = 1800  # Refresh sitemap & URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
 RATE_LIMIT_COOLDOWN = 300
 MAX_HISTORY_PER_ITEM = 100
 
-_DISCOVERY_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_DISCOVERY_CACHE: tuple[float, list[dict], list[dict]] = (0.0, [], [])
 _SITEMAP_CACHE: tuple[float, str] = (0.0, "")
 _HMT_IN_BACKOFF_UNTIL = 0.0
+_SLOW_LANE_CURSOR = 0
 _LIVE_STATS: dict = {
     "started_at": time.time(),
     "last_scan_ist": "Starting up...",
     "last_scan_secs": 0.0,
     "in_pages": 0,
+    "in_fast_total": 0,
+    "in_slow_total": 0,
+    "in_checked_cycle": 0,
     "store_pages": 0,
     "in_stock": 0,
-    "tracked_names": [],
+    "fast_names": [],
+    "slow_names": [],
+    "store_names": [],
 }
 
 
 def load_state() -> dict:
     if not STATE_FILE.exists():
-        return {"_baseline_done": False, "items": {}}
+        return {"_baseline_done": False, "_schema_version": SCHEMA_VERSION, "items": {}}
     return json.loads(STATE_FILE.read_text(encoding="utf-8"))
 
 
@@ -95,8 +127,28 @@ def _apply_js_cookie_challenge(client: httpx.AsyncClient, page_html: str) -> boo
     return matched
 
 
+def classify_url_lane(clean_url: str) -> str | None:
+    """Returns 'fast', 'slow', or None (skip) for an hmtwatches.in product URL."""
+    low = clean_url.lower()
+    if any(kw in low for kw in FAST_KEYWORDS):
+        return "fast"
+    if "stellar" in low:
+        if any(tok in low for tok in STELLAR_FAST_TOKENS):
+            return "fast"
+        if any(tok in low for tok in STELLAR_SLOW_TOKENS):
+            return "slow"
+        return None
+    if "sangam" in low:
+        if any(tok in low for tok in SANGAM_FAST_TOKENS):
+            return "fast"
+        return "slow"
+    if any(kw in low for kw in SLOW_KEYWORDS):
+        return "slow"
+    return None
+
+
 async def fetch_sitemap_cached(client: httpx.AsyncClient) -> str:
-    """Fetches hmtwatches.in sitemap.xml once per DISCOVERY_TTL_SECONDS across all keywords."""
+    """Fetches hmtwatches.in sitemap.xml once per DISCOVERY_TTL_SECONDS."""
     global _SITEMAP_CACHE
     now = time.time()
     if _SITEMAP_CACHE[1] and (now - _SITEMAP_CACHE[0]) < DISCOVERY_TTL_SECONDS:
@@ -112,32 +164,37 @@ async def fetch_sitemap_cached(client: httpx.AsyncClient) -> str:
     return _SITEMAP_CACHE[1]
 
 
-async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
+async def discover_lanes(client: httpx.AsyncClient) -> tuple[list[dict], list[dict]]:
+    """Discovers tracked hmtwatches.in URLs and partitions them into (fast_watches, slow_watches)."""
     seen: set[str] = set()
-    watches: list[dict] = []
+    fast_watches: list[dict] = []
+    slow_watches: list[dict] = []
 
     def add_watch(full_url: str, fallback_name: str = "") -> None:
         clean_url = full_url.split("?")[0].strip()
-        if (
-            not clean_url
-            or clean_url in seen
-            or keyword.lower() not in clean_url.lower()
-            or "automatic" in clean_url.lower()
-        ):
+        if not clean_url or clean_url in seen:
+            return
+        lane = classify_url_lane(clean_url)
+        if lane is None:
             return
         seen.add(clean_url)
         slug_match = re.search(r"(product-(\d+)-[a-z0-9-]+)", clean_url, re.I)
         watch_id = slug_match.group(1).lower() if slug_match else clean_url
         numeric_id = slug_match.group(2) if slug_match else None
         pretty_name = fallback_name or re.sub(r"^product-\d+-", "", watch_id).replace("-", " ").title()
-        watches.append({
+        record = {
             "id": watch_id,
             "numeric_id": numeric_id,
             "name": pretty_name,
             "url": clean_url,
+            "lane": lane,
             "purchase_root_selector": "div._product-detail-content",
             "price_selector": ".price, .product-price, ._p-price-box",
-        })
+        }
+        if lane == "fast":
+            fast_watches.append(record)
+        else:
+            slow_watches.append(record)
 
     def extract_from_text(body: str) -> None:
         for slug in re.findall(r"https?://[^\"'<\s]*product-\d+-[a-z0-9-]+", body, re.I):
@@ -154,29 +211,48 @@ async def discover_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
     if sitemap_body:
         extract_from_text(sitemap_body)
 
-    try:
-        search_url = f"{BASE_URL}search_products?keys={keyword}&_t={int(time.time())}"
-        resp = await client.get(search_url, headers=monitor.HEADERS, timeout=20.0)
-        if resp.status_code == 200:
-            extract_from_text(resp.text)
-    except httpx.HTTPError:
-        pass
-    await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
+    for kw in SEARCH_BACKUP_KEYWORDS:
+        try:
+            search_url = f"{BASE_URL}search_products?keys={kw}"
+            resp = await client.get(search_url, headers=monitor.HEADERS, timeout=20.0)
+            if resp.status_code == 200:
+                extract_from_text(resp.text)
+        except httpx.HTTPError:
+            pass
+        await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
 
-    return watches
+    return fast_watches, slow_watches
 
 
-async def get_cached_urls(client: httpx.AsyncClient, keyword: str) -> list[dict]:
-    cached = _DISCOVERY_CACHE.get(keyword)
+async def get_cached_lanes(client: httpx.AsyncClient) -> tuple[list[dict], list[dict]]:
+    global _DISCOVERY_CACHE
+    ts, cached_fast, cached_slow = _DISCOVERY_CACHE
     now = time.time()
-    if cached and (now - cached[0]) < DISCOVERY_TTL_SECONDS:
-        return cached[1]
-    watches = await discover_urls(client, keyword)
-    if cached and len(watches) < len(cached[1]):
-        return cached[1]
-    if watches:
-        _DISCOVERY_CACHE[keyword] = (now, watches)
-    return watches
+    if (cached_fast or cached_slow) and (now - ts) < DISCOVERY_TTL_SECONDS:
+        return cached_fast, cached_slow
+
+    fast_watches, slow_watches = await discover_lanes(client)
+    if (cached_fast or cached_slow) and (len(fast_watches) + len(slow_watches)) < (len(cached_fast) + len(cached_slow)):
+        return cached_fast, cached_slow
+    if fast_watches or slow_watches:
+        _DISCOVERY_CACHE = (now, fast_watches, slow_watches)
+    return fast_watches, slow_watches
+
+
+def next_slow_lane_slice(slow_watches: list[dict], batch_size: int = SLOW_LANE_BATCH_SIZE) -> list[dict]:
+    """Returns the next round-robin slice of Slow Lane watches and advances the cursor."""
+    global _SLOW_LANE_CURSOR
+    total = len(slow_watches)
+    if total == 0:
+        return []
+    count = min(batch_size, total)
+    start = _SLOW_LANE_CURSOR % total
+    if start + count <= total:
+        picked = slow_watches[start : start + count]
+    else:
+        picked = slow_watches[start:] + slow_watches[: (start + count) - total]
+    _SLOW_LANE_CURSOR = (start + count) % total
+    return picked
 
 
 def _extract_html_meta(page_html: str) -> tuple[int | None, str | None]:
@@ -198,36 +274,17 @@ def _extract_html_meta(page_html: str) -> tuple[int | None, str | None]:
     return qty, img
 
 
-async def fetch_html_meta(client: httpx.AsyncClient, url: str) -> tuple[int | None, str | None]:
-    """Reads exact unit count (prodQty) and product photo in one request."""
-    try:
-        sep = "&" if "?" in url else "?"
-        resp = await client.get(f"{url}{sep}_t={int(time.time())}", headers=monitor.HEADERS, timeout=5.0)
-        if resp.status_code == 200:
-            return _extract_html_meta(resp.text)
-    except httpx.HTTPError:
-        pass
-    return None, None
-
-
-async def fetch_html_qty(client: httpx.AsyncClient, url: str) -> int | None:
-    """Reads exact unit count from var prodQty = parseInt("...") on the live product page."""
-    qty, _ = await fetch_html_meta(client, url)
-    return qty
-
-
 async def check_one_async(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, product: dict
 ) -> monitor.CheckResult:
-    """Checks HTML product page directly (bypasses /product_view 429 limit) + parses prodQty & photo."""
+    """Checks HTML product page directly (no ?_t= cache-buster; bypasses /product_view 429)."""
     global _HMT_IN_BACKOFF_UNTIL
 
     async with sem:
         for attempt in range(2):
             try:
-                sep = "&" if "?" in product["url"] else "?"
                 resp = await client.get(
-                    f"{product['url']}{sep}_t={int(time.time())}",
+                    product["url"],
                     headers=monitor.HEADERS,
                     timeout=15.0,
                 )
@@ -275,7 +332,7 @@ async def check_one_async(
 async def check_hmt_store(
     client: httpx.AsyncClient, on_result=None
 ) -> list[monitor.CheckResult]:
-    """Checks Kohinoor & Tareeq Quartz pages on hmtwatches.store concurrently (4x)."""
+    """Checks pinned HMT product pages on hmtwatches.store concurrently (4x)."""
     sem = asyncio.Semaphore(STORE_CONCURRENCY)
 
     async def fetch_store_page(pid: str, name: str, url: str, fallback_price: str) -> monitor.CheckResult | None:
@@ -318,41 +375,25 @@ async def check_hmt_store(
     )
     results = [r for r in raw_results if r is not None]
     in_stock_count = sum(1 for r in results if r.status == "in_stock")
-    print(f"[hmtwatches.store] Checked {len(results)} Quartz pages ({in_stock_count} in stock)")
+    print(f"[hmtwatches.store] Checked {len(results)} pages ({in_stock_count} in stock)")
     return results
 
 
 def _dial_emoji(name: str) -> str:
-    low = name.lower()
-    if "dark blue" in low:
-        return "🔵"
-    if "light blue" in low or "turquoise" in low:
-        return "🩵"
-    if "pink" in low:
-        return "🩷"
-    if "yellow" in low:
-        return "🟡"
-    if "maroon" in low:
-        return "🍷"
-    if "green" in low:
-        return "🟢"
-    if "black" in low:
-        return "⚫"
-    if "silver" in low:
-        return "⚪"
-    if "grey" in low or "gray" in low:
-        return "🔘"
-    if "sunray blue" in low:
-        return "🔵"
-    return "⌚"
+    return monitor.dial_emoji(name)
 
 
 def _short_watch_name(pid: str, name: str = "") -> str:
-    label = name or re.sub(r"^product-\d+-", "", pid).replace("-", " ").title()
-    label = re.sub(r"^HMT\s+Kohinoor\s+Quartz\s+B1\s+", "", label, flags=re.I)
-    label = re.sub(r"^HMT\s+Kohinoor\s+Quartz\s+B\s+", "", label, flags=re.I)
-    label = re.sub(r"^HMT\s+Tareeq\s+Quartz\s+", "Tareeq ", label, flags=re.I)
-    return label.strip()
+    raw = name or re.sub(r"^product-\d+-", "", pid).replace("-", " ").title()
+    clean = re.sub(r"\s*\[hmtwatches\.store\]", "", raw, flags=re.I).strip()
+    series, movement, dial = monitor.detect_series_and_movement(clean)
+    if series == "Kohinoor" and movement != "Automatic":
+        return dial
+    if series == "Kohinoor" and movement == "Automatic":
+        return f"Kohinoor Auto {dial}"
+    if dial.lower() == series.lower():
+        return series
+    return f"{series} {dial}"
 
 
 def _compact_ist(ist_str: str) -> str:
@@ -413,11 +454,11 @@ def build_history_message(query: str = "") -> str:
         if not matches:
             return (
                 f"No history matched <b>{html.escape(query.strip())}</b>.\n"
-                f"Send /history to see all dials."
+                f"Send /history to see all watches."
             )
 
         blocks = []
-        for pid, name, hist in matches:
+        for pid, name, hist in matches[:12]:
             short = html.escape(_short_watch_name(pid, name))
             emoji = _dial_emoji(name)
             ordered = sorted(hist, key=lambda e: e.get("ts", 0), reverse=True)
@@ -430,8 +471,8 @@ def build_history_message(query: str = "") -> str:
 
     records.sort(key=lambda r: max((e.get("ts", 0) for e in r[2]), default=0), reverse=True)
     total_drops = sum(len(r[2]) for r in records)
-    lines = [f"<b>📊 HMT Restock History</b> <i>({total_drops} drops • {len(records)} dials)</i>\n"]
-    for pid, name, hist in records:
+    lines = [f"<b>📊 HMT Restock History</b> <i>({total_drops} drops • {len(records)} watches)</i>\n"]
+    for pid, name, hist in records[:25]:
         short = html.escape(_short_watch_name(pid, name))
         emoji = _dial_emoji(name)
         latest = max(hist, key=lambda e: e.get("ts", 0))
@@ -448,22 +489,52 @@ def build_history_message(query: str = "") -> str:
     return "\n".join(lines)
 
 
-def build_list_message() -> str:
-    names = _LIVE_STATS["tracked_names"]
-    if not names:
-        return "First scan is still in progress—try /list again in 20 seconds."
-    in_names = [n for n in names if "[hmtwatches.store]" not in n]
-    store_names = [n.replace(" [hmtwatches.store]", "") for n in names if "[hmtwatches.store]" in n]
+def build_list_message(query: str = "") -> str:
+    fast_names = _LIVE_STATS.get("fast_names", [])
+    slow_names = _LIVE_STATS.get("slow_names", [])
+    store_names = _LIVE_STATS.get("store_names", [])
+    total = len(fast_names) + len(slow_names) + len(store_names)
+    if total == 0:
+        return "First scan is still in progress—try /list again in 30 seconds."
 
-    lines = [f"<b>⌚ Tracked Watches ({len(names)})</b>\n"]
-    if in_names:
-        lines.append(f"<b><code>hmtwatches.in</code> ({len(in_names)})</b>")
-        for n in in_names:
-            lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+    q = query.strip().lower()
+    if q:
+        tokens = [t for t in q.split() if t]
+        fast_m = [n for n in fast_names if all(t in n.lower() for t in tokens)]
+        slow_m = [n for n in slow_names if all(t in n.lower() for t in tokens)]
+        store_m = [n for n in store_names if all(t in n.lower() for t in tokens)]
+        if not (fast_m or slow_m or store_m):
+            return f"No tracked watches matched <b>{html.escape(query.strip())}</b>."
+        lines = [f"<b>⌚ Tracked Matches: {html.escape(query.strip())}</b>\n"]
+        if fast_m:
+            lines.append(f"<b>⚡ Fast Lane ({len(fast_m)})</b>")
+            for n in fast_m[:40]:
+                lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+        if slow_m:
+            lines.append(f"\n<b>🐢 Slow Lane ({len(slow_m)})</b>")
+            for n in slow_m[:40]:
+                lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+        if store_m:
+            lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_m)})</b>")
+            for n in store_m[:40]:
+                lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+        return "\n".join(lines)
+
+    def summarize_by_series(names: list[str]) -> list[str]:
+        counts = Counter(monitor.detect_series_and_movement(n)[0] for n in names)
+        return [f"• <b>{series}</b> — {cnt}" for series, cnt in counts.most_common()]
+
+    lines = [f"<b>⌚ Tracked Watches ({total} total)</b>\n"]
+    if fast_names:
+        lines.append(f"<b>⚡ Fast Lane • hmtwatches.in ({len(fast_names)} — every cycle)</b>")
+        lines.extend(summarize_by_series(fast_names))
+    if slow_names:
+        lines.append(f"\n<b>🐢 Slow Lane • hmtwatches.in ({len(slow_names)} — {SLOW_LANE_BATCH_SIZE}/cycle)</b>")
+        lines.extend(summarize_by_series(slow_names))
     if store_names:
-        lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_names)})</b>")
-        for n in store_names:
-            lines.append(f"{_dial_emoji(n)} {html.escape(_short_watch_name('', n))}")
+        lines.append(f"\n<b>🌐 hmtwatches.store ({len(store_names)} — parallel)</b>")
+        lines.extend(summarize_by_series(store_names))
+    lines.append("\n<i>See dials:</i> <code>/list kohinoor</code> • <code>/list sangam</code> • <code>/list stellar</code>")
     return "\n".join(lines)
 
 
@@ -471,14 +542,19 @@ def build_status_message() -> str:
     uptime_mins = int((time.time() - _LIVE_STATS["started_at"]) // 60)
     hours, mins = divmod(uptime_mins, 60)
     in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
-    total_unique = _LIVE_STATS["in_pages"] + _LIVE_STATS["store_pages"]
+    in_fast = _LIVE_STATS.get("in_fast_total", 0)
+    in_slow = _LIVE_STATS.get("in_slow_total", 0)
+    in_checked = _LIVE_STATS.get("in_checked_cycle", _LIVE_STATS.get("in_pages", 0))
+    store_cnt = _LIVE_STATS.get("store_pages", 0)
+    total_unique = in_fast + in_slow + store_cnt
+
     sleeping = _is_sleep_now()
     peak = _is_peak_now()
     if sleeping:
-        header = "<b>😴 HMT Tracker • Sleeping</b>"
+        header = "<b>😴 HMT Tracker v3.0 • Sleeping</b>"
         mode_label = "🌙 Sleep Mode (resumes 8:00 AM IST)"
     else:
-        header = "<b>🟢 HMT Tracker • Running</b>"
+        header = "<b>🟢 HMT Tracker v3.0 • Running</b>"
         mode_label = (
             f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
             if peak
@@ -495,11 +571,11 @@ def build_status_message() -> str:
         f"<b>Uptime:</b> {hours}h {mins}m\n"
         f"<b>Mode:</b> {mode_label}\n"
         f"<b>Last Scan:</b> {last_scan} IST{scan_dur}\n\n"
-        f"<b>Stores ({total_unique} watches)</b>\n"
-        f"• <code>hmtwatches.in</code> — {_LIVE_STATS['in_pages']} Quartz ({in_ok})\n"
-        f"• <code>hmtwatches.store</code> — {_LIVE_STATS['store_pages']} Quartz (OK)\n"
+        f"<b>Tracked ({total_unique} watches)</b>\n"
+        f"• <code>hmtwatches.in</code> — {in_fast} Fast + {in_slow} Slow ({in_checked}/cycle, {in_ok})\n"
+        f"• <code>hmtwatches.store</code> — {store_cnt} Watches (OK)\n"
         f"• <b>In Stock Now:</b> {stock_badge}\n\n"
-        f"<i>Commands:</i> /list • /history"
+        f"<i>Commands:</i> /list • /list &lt;model&gt; • /history"
     )
 
 
@@ -536,7 +612,9 @@ async def telegram_command_listener() -> None:
                     if text.startswith("/status"):
                         reply = build_status_message()
                     elif text.startswith("/list"):
-                        reply = build_list_message()
+                        parts = raw_text.split(None, 1)
+                        query = parts[1] if len(parts) > 1 else ""
+                        reply = build_list_message(query)
                     elif text.startswith("/history"):
                         parts = raw_text.split(None, 1)
                         query = parts[1] if len(parts) > 1 else ""
@@ -565,7 +643,7 @@ def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
     minutes = now_ist.hour * 60 + now_ist.minute
     if (8 * 60 + 45) <= minutes <= (9 * 60) and state.get("_last_heartbeat_date") != today:
         send_telegram_notice(
-            f"HMT Tracker alive — watching {watch_count} Kohinoor & Tareeq Quartz watches across hmtwatches.in & hmtwatches.store."
+            f"HMT Tracker v3.0 alive — watching {watch_count} HMT watches across hmtwatches.in & hmtwatches.store."
         )
         state["_last_heartbeat_date"] = today
 
@@ -575,21 +653,28 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     state = load_state()
     items = state.setdefault("items", {})
     baseline_done = state.get("_baseline_done", False)
+    needs_v3_baseline = state.get("_schema_version", 2) < SCHEMA_VERSION
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
     all_results: list[monitor.CheckResult] = []
     seen_ids: set[str] = set()
     in_valid_count = 0
+    fast_total = 0
+    slow_total = 0
 
     def process_result(result: monitor.CheckResult) -> None:
         if result.status == "unknown":
             return
+        is_new_item = result.product_id not in items
         entry = items.get(result.product_id, {"status": "unknown", "last_alerted_at": 0})
         prev_status = entry.get("status", "unknown")
         now_ts = time.time()
 
+        # On first v3.0 boot, silently baseline newly added SKUs so already-in-stock models don't spam alerts
+        suppress_migration_alert = needs_v3_baseline and is_new_item
         cooldown_ok = (now_ts - entry.get("last_alerted_at", 0)) >= 300
         should_alert = (
             baseline_done
+            and not suppress_migration_alert
             and result.status == "in_stock"
             and prev_status != "in_stock"
             and cooldown_ok
@@ -619,43 +704,46 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
         if should_alert:
             save_state(state)
 
-    async def scan_hmt_in(client: httpx.AsyncClient) -> tuple[list[monitor.CheckResult], int]:
+    async def scan_hmt_in(client: httpx.AsyncClient) -> tuple[list[monitor.CheckResult], int, list[dict], list[dict]]:
         results: list[monitor.CheckResult] = []
         valid_count = 0
         if time.time() < _HMT_IN_BACKOFF_UNTIL:
             rem = int(_HMT_IN_BACKOFF_UNTIL - time.time())
             print(f"[hmtwatches.in] Cooling down from 429 ({rem}s left) — checking hmtwatches.store only")
-            return results, valid_count
+            return results, valid_count, [], []
 
-        for kw in SEARCH_KEYWORDS:
-            watches = await get_cached_urls(client, kw)
-            if not watches:
+        fast_watches, slow_watches = await get_cached_lanes(client)
+        # On first v3.0 migration cycle, scan all Slow Lane watches once so every new SKU is cleanly baselined
+        slow_batch = slow_watches if needs_v3_baseline else next_slow_lane_slice(slow_watches)
+        to_scan = fast_watches + slow_batch
+
+        for w in to_scan:
+            if w["id"] in seen_ids:
                 continue
-            site_results: list[monitor.CheckResult] = []
-            for w in watches:
-                if w["id"] in seen_ids:
-                    continue
-                seen_ids.add(w["id"])
-                if time.time() < _HMT_IN_BACKOFF_UNTIL:
-                    break
-                res = await check_one_async(client, sem, w)
-                process_result(res)
-                site_results.append(res)
-                await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
-            valid_count += sum(1 for r in site_results if r.status != "unknown")
-            in_stock_count = sum(1 for r in site_results if r.status == "in_stock")
-            print(f"[hmtwatches.in:{kw}] Checked {len(site_results)} Quartz HTML ({in_stock_count} in stock)")
-            results.extend(site_results)
-        return results, valid_count
+            seen_ids.add(w["id"])
+            if time.time() < _HMT_IN_BACKOFF_UNTIL:
+                break
+            res = await check_one_async(client, sem, w)
+            process_result(res)
+            results.append(res)
+            await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
+
+        valid_count = sum(1 for r in results if r.status != "unknown")
+        in_stock_count = sum(1 for r in results if r.status == "in_stock")
+        tag = "v3-baseline" if needs_v3_baseline else f"fast={len(fast_watches)}, slow_slice={len(slow_batch)}/{len(slow_watches)}"
+        print(f"[hmtwatches.in] Checked {len(results)} HTML ({tag}; {valid_count} valid, {in_stock_count} in stock)")
+        return results, valid_count, fast_watches, slow_watches
 
     own_client = shared_client is None
     client = shared_client or httpx.AsyncClient(http2=True, follow_redirects=True)
     _init_hmt_cookies(client)
     try:
-        (in_results, in_valid_count), store_results = await asyncio.gather(
+        (in_results, in_valid_count, fast_watches, slow_watches), store_results = await asyncio.gather(
             scan_hmt_in(client),
             check_hmt_store(client, on_result=process_result),
         )
+        fast_total = len(fast_watches)
+        slow_total = len(slow_watches)
         all_results.extend(in_results)
         all_results.extend(store_results)
     finally:
@@ -665,19 +753,30 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     valid_results = [r for r in all_results if r.status != "unknown"]
 
     _LIVE_STATS["in_pages"] = in_valid_count
+    _LIVE_STATS["in_fast_total"] = fast_total
+    _LIVE_STATS["in_slow_total"] = slow_total
+    _LIVE_STATS["in_checked_cycle"] = in_valid_count
+    if fast_watches or slow_watches:
+        _LIVE_STATS["fast_names"] = [w["name"] for w in fast_watches]
+        _LIVE_STATS["slow_names"] = [w["name"] for w in slow_watches]
+    _LIVE_STATS["store_pages"] = len(store_results)
+    _LIVE_STATS["store_names"] = [r.name for r in store_results]
+
     if in_valid_count == 0 and time.time() >= _HMT_IN_BACKOFF_UNTIL:
         state["_in_zero_streak"] = state.get("_in_zero_streak", 0) + 1
         if state["_in_zero_streak"] == 6:
             send_telegram_notice("HMT Tracker warning: hmtwatches.in returned 0 valid watches for 6 consecutive scans.")
     elif in_valid_count > 0:
         if state.get("_in_zero_streak", 0) >= 6:
-            send_telegram_notice(f"HMT Tracker recovered: hmtwatches.in is back online ({in_valid_count} Quartz).")
+            send_telegram_notice(f"HMT Tracker recovered: hmtwatches.in is back online ({in_valid_count} watches checked).")
         state["_in_zero_streak"] = 0
-    _LIVE_STATS["store_pages"] = len(store_results)
-    _LIVE_STATS["in_stock"] = sum(1 for r in valid_results if r.status == "in_stock")
+
+    # Live in-stock count across all known items (including slow-lane items not in this cycle's slice)
+    _LIVE_STATS["in_stock"] = sum(
+        1 for entry in items.values() if entry.get("status") == "in_stock"
+    )
     _LIVE_STATS["last_scan_ist"] = monitor.datetime.now(monitor.IST).strftime("%d %b %Y, %I:%M:%S %p IST")
     _LIVE_STATS["last_scan_secs"] = round(time.time() - cycle_t0, 1)
-    _LIVE_STATS["tracked_names"] = [r.name for r in valid_results]
 
     if not valid_results:
         errors = state.get("_consecutive_errors", 0) + 1
@@ -689,7 +788,9 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     else:
         state["_consecutive_errors"] = 0
         state["_baseline_done"] = True
-        maybe_send_daily_heartbeat(state, len(valid_results))
+        if needs_v3_baseline and in_valid_count > 0:
+            state["_schema_version"] = SCHEMA_VERSION
+        maybe_send_daily_heartbeat(state, fast_total + slow_total + len(store_results))
 
     save_state(state)
     return len(valid_results) > 0
