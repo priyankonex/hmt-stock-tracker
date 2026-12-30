@@ -502,6 +502,16 @@ def build_history_message(query: str = "") -> str:
     return "\n".join(lines)
 
 
+def _fmt_price_short(raw: str) -> str:
+    if not raw or raw == "N/A":
+        return ""
+    m = re.search(r"(\d[\d,]*)", raw)
+    if not m:
+        return raw.strip()
+    num = int(m.group(1).replace(",", ""))
+    return f"₹{num:,}"
+
+
 def _collect_live_stock(state: dict) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
     items = state.get("items", {})
     store_url_map = {pid: url for pid, _, url, _ in STORE_PAGES}
@@ -526,8 +536,13 @@ def _collect_live_stock(state: dict) -> tuple[list[tuple[str, dict]], list[tuple
         else:
             in_live.append((pid, rec))
 
-    in_live.sort(key=lambda x: (_short_watch_name(x[0], x[1]["name"]).lower(), x[0]))
-    store_live.sort(key=lambda x: (_short_watch_name(x[0], x[1]["name"]).lower(), x[0]))
+    def sort_key(pair: tuple[str, dict]):
+        pid, r = pair
+        qty = r["qty"] if isinstance(r["qty"], int) else 999999
+        return (qty, _short_watch_name(pid, r["name"]).lower())
+
+    in_live.sort(key=sort_key)
+    store_live.sort(key=sort_key)
     return in_live, store_live
 
 
@@ -542,61 +557,61 @@ def build_stock_message(
     last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
 
     sig_rows = [
-        (pid, r["qty"], r["price"])
+        ("v2", pid, r["qty"], r["price"])
         for pid, r in (in_live + store_live)
     ]
     content_hash = hashlib.sha1(json.dumps(sig_rows, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
     if total_live == 0:
-        title = "<b>📌 Live HMT Stock Board (0 in stock)</b>" if board_mode else "<b>📦 In Stock Right Now (0 watches)</b>"
-        footer = (
-            f"<i>Updated: {last_scan} IST • Auto-updates when stock changes</i>"
-            if board_mode
-            else f"<i>Last scan: {last_scan} IST</i>"
-        )
-        text = (
-            f"{title}\n\n"
-            "Nothing is currently in stock across <code>hmtwatches.in</code> or <code>hmtwatches.store</code>.\n\n"
-            f"{footer}"
-        )
+        if board_mode:
+            text = (
+                "<b>📌 Live HMT Stock Board</b>\n"
+                "<i>Real-time list of tracked HMT watches currently in stock.</i>\n\n"
+                "All tracked watches are currently out of stock.\n\n"
+                f"<i>Updated {last_scan} IST</i>"
+            )
+        else:
+            text = (
+                "<b>📦 In Stock Right Now (0)</b>\n\n"
+                "Nothing is currently in stock.\n\n"
+                f"<i>Last scan: {last_scan} IST</i>"
+            )
         return text, content_hash
-
-    known_qtys = [r["qty"] for _, r in (in_live + store_live) if isinstance(r["qty"], int)]
-    total_u = sum(known_qtys)
-    unit_summary = f" • {total_u} {'unit' if total_u == 1 else 'units'}" if known_qtys else ""
-    watch_word = "watch" if total_live == 1 else "watches"
 
     def fmt_row(pid: str, r: dict) -> str:
         short = html.escape(_short_watch_name(pid, r["name"]))
         emoji = _dial_emoji(r["name"])
+        parts: list[str] = []
         qty = r["qty"]
         if isinstance(qty, int):
-            q_str = f"<b>{qty} {'unit' if qty == 1 else 'units'}</b>"
+            parts.append(f"{qty} left")
         else:
-            q_str = "<i>in stock</i>"
-        price_str = f" • {html.escape(r['price'])}" if r["price"] and r["price"] != "N/A" else ""
-        link_str = f' • <a href="{html.escape(r["url"], quote=True)}">Buy</a>' if r["url"] else ""
-        return f"{emoji} <b>{short}</b> — {q_str}{price_str}{link_str}"
+            parts.append("In stock")
+        price_clean = _fmt_price_short(r["price"])
+        if price_clean:
+            parts.append(html.escape(price_clean))
+        if r["url"]:
+            parts.append(f'<a href="{html.escape(r["url"], quote=True)}">Buy →</a>')
+        meta = " · ".join(parts)
+        return f"{emoji} <b>{short}</b>\n   {meta}"
 
-    heading = (
-        f"<b>📌 Live HMT Stock Board ({total_live} {watch_word}{unit_summary})</b>"
-        if board_mode
-        else f"<b>🔥 In Stock Right Now ({total_live} {watch_word}{unit_summary})</b>"
-    )
-    lines = [heading]
+    if board_mode:
+        lines = [
+            "<b>📌 Live HMT Stock Board</b>",
+            "<i>Real-time list of tracked HMT watches currently in stock.</i>",
+        ]
+    else:
+        watch_word = "watch" if total_live == 1 else "watches"
+        lines = [f"<b>🔥 In Stock Right Now ({total_live} {watch_word})</b>"]
+
     if in_live:
-        lines.append(f"\n<b><code>hmtwatches.in</code> ({len(in_live)})</b>")
-        for pid, r in in_live[:35]:
-            lines.append(fmt_row(pid, r))
+        lines.append(f"\n<b>hmtwatches.in</b> · {len(in_live)} available\n")
+        lines.append("\n\n".join(fmt_row(pid, r) for pid, r in in_live[:30]))
     if store_live:
-        lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_live)})</b>")
-        for pid, r in store_live[:20]:
-            lines.append(fmt_row(pid, r))
-    footer = (
-        f"\n<i>Updated: {last_scan} IST • Auto-updates silently on stock changes</i>"
-        if board_mode
-        else f"\n<i>Last scan: {last_scan} IST</i>"
-    )
+        lines.append(f"\n<b>hmtwatches.store</b> · {len(store_live)} available\n")
+        lines.append("\n\n".join(fmt_row(pid, r) for pid, r in store_live[:20]))
+
+    footer = f"\n<i>Updated {last_scan} IST</i>" if board_mode else f"\n<i>Last scan: {last_scan} IST</i>"
     lines.append(footer)
     return "\n".join(lines), content_hash
 
@@ -740,41 +755,40 @@ def build_list_message(query: str = "") -> str:
 def build_status_message() -> str:
     uptime_mins = int((time.time() - _LIVE_STATS["started_at"]) // 60)
     hours, mins = divmod(uptime_mins, 60)
-    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 cooldown ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
+    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
     in_fast = _LIVE_STATS.get("in_fast_total", 0)
     in_slow = _LIVE_STATS.get("in_slow_total", 0)
-    in_checked = _LIVE_STATS.get("in_checked_cycle", _LIVE_STATS.get("in_pages", 0))
+    in_total = in_fast + in_slow
     store_cnt = _LIVE_STATS.get("store_pages", 0)
-    total_unique = in_fast + in_slow + store_cnt
+    total_unique = in_total + store_cnt
 
     sleeping = _is_sleep_now()
     peak = _is_peak_now()
     if sleeping:
-        header = "<b>😴 HMT Tracker v3.2 • Sleeping</b>"
-        mode_label = "🌙 Sleep Mode (resumes 8:00 AM IST)"
+        header = "<b>😴 HMT Tracker v3.2</b>"
+        mode_short = "Sleep (resumes 8 AM)"
+    elif peak:
+        header = "<b>🟢 HMT Tracker v3.2</b>"
+        mode_short = f"Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s)"
     else:
-        header = "<b>🟢 HMT Tracker v3.2 • Running</b>"
-        mode_label = (
-            f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
-            if peak
-            else f"🌤️ Off-Peak ({os.getenv('POLL_SECONDS', '30')}s rest)"
-        )
+        header = "<b>🟢 HMT Tracker v3.2</b>"
+        mode_short = f"Off-Peak ({os.getenv('POLL_SECONDS', '30')}s)"
+
     scan_secs = _LIVE_STATS.get("last_scan_secs", 0.0)
     scan_dur = f" ({scan_secs:.1f}s)" if scan_secs > 0 else ""
     last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
     in_stock = _LIVE_STATS["in_stock"]
-    stock_badge = f"<b>🔥 {in_stock} LIVE</b>" if in_stock > 0 else "0"
+    stock_badge = f"🔥 <b>{in_stock} in stock</b>" if in_stock > 0 else "0"
 
     return (
         f"{header}\n\n"
-        f"<b>Uptime:</b> {hours}h {mins}m\n"
-        f"<b>Mode:</b> {mode_label}\n"
-        f"<b>Last Scan:</b> {last_scan} IST{scan_dur}\n\n"
-        f"<b>Tracked ({total_unique} watches)</b>\n"
-        f"• <code>hmtwatches.in</code> — {in_fast} Fast + {in_slow} Slow ({in_checked}/cycle, {in_ok})\n"
-        f"• <code>hmtwatches.store</code> — {store_cnt} Watches (OK)\n"
-        f"• <b>In Stock Now:</b> {stock_badge}\n\n"
-        f"<i>Commands:</i> /stock • /list • /list &lt;model&gt; • /history"
+        f"<b>Mode:</b> {mode_short} · Up {hours}h {mins}m\n"
+        f"<b>Scan:</b> {last_scan}{scan_dur}\n"
+        f"<b>Live:</b> {stock_badge}\n\n"
+        f"<b>Watching {total_unique} watches</b>\n"
+        f"• <code>hmtwatches.in</code> — {in_total} ({in_fast}F / {in_slow}S) · {in_ok}\n"
+        f"• <code>hmtwatches.store</code> — {store_cnt} · OK\n\n"
+        f"/stock · /list · /history"
     )
 
 
