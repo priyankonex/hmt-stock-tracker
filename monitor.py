@@ -247,13 +247,24 @@ def dial_emoji(text: str) -> str:
     return "⌚"
 
 
+def format_duration(seconds: int) -> str:
+    secs = max(1, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins = round(secs / 60)
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_m = divmod(secs // 60, 60)
+    return f"{hours}h {rem_m}m" if rem_m else f"{hours}h"
+
+
 def _send_telegram_card(
     token: str,
     target_chat_id: str,
     caption: str,
     reply_markup: dict,
     image_url: str | None = None,
-) -> None:
+) -> dict | None:
     if image_url:
         try:
             resp = httpx.post(
@@ -267,8 +278,10 @@ def _send_telegram_card(
                 },
                 timeout=15.0,
             )
-            if resp.status_code == 200 and resp.json().get("ok"):
-                return
+            data = resp.json()
+            if resp.status_code == 200 and data.get("ok"):
+                msg_id = (data.get("result") or {}).get("message_id")
+                return {"chat_id": str(target_chat_id), "message_id": msg_id, "is_photo": True}
         except Exception:
             pass
 
@@ -284,8 +297,11 @@ def _send_telegram_card(
         timeout=15.0,
     )
     resp.raise_for_status()
-    if not resp.json().get("ok"):
+    data = resp.json()
+    if not data.get("ok"):
         raise RuntimeError(f"Telegram API rejected message: {resp.text}")
+    msg_id = (data.get("result") or {}).get("message_id")
+    return {"chat_id": str(target_chat_id), "message_id": msg_id, "is_photo": False}
 
 
 def format_telegram_caption(result: CheckResult, now_ist: str | None = None) -> str:
@@ -328,7 +344,64 @@ def format_telegram_caption(result: CheckResult, now_ist: str | None = None) -> 
     return "\n".join(lines)
 
 
-def send_telegram(result: CheckResult) -> None:
+def build_sold_out_caption(original_caption: str, duration_str: str) -> str:
+    sold_line = f"❌ <b>Sold out</b> <i>(lasted {duration_str})</i>"
+    if "✅ <b>In stock:</b> Available" in original_caption:
+        return original_caption.replace("✅ <b>In stock:</b> Available", sold_line, 1)
+    return f"{original_caption}\n{sold_line}"
+
+
+def mark_alert_sold_out(active_alert: dict, elapsed_seconds: int) -> int:
+    """Edits previously sent restock cards in-place to show 'Sold out (lasted Xm)'."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    messages = active_alert.get("messages") or []
+    if not token or not messages:
+        return 0
+
+    duration_str = format_duration(elapsed_seconds)
+    updated_caption = build_sold_out_caption(active_alert.get("caption", ""), duration_str)
+    url = active_alert.get("url")
+    reply_markup = (
+        {"inline_keyboard": [[{"text": f"❌ Sold Out ({duration_str})", "url": url}]]}
+        if url
+        else None
+    )
+
+    edited = 0
+    for m in messages:
+        cid = m.get("chat_id")
+        mid = m.get("message_id")
+        if not cid or not mid:
+            continue
+        is_photo = bool(m.get("is_photo"))
+        endpoint = "editMessageCaption" if is_photo else "editMessageText"
+        payload: dict = {
+            "chat_id": cid,
+            "message_id": mid,
+            "parse_mode": "HTML",
+        }
+        if is_photo:
+            payload["caption"] = updated_caption
+        else:
+            payload["text"] = updated_caption
+            payload["disable_web_page_preview"] = True
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+
+        try:
+            resp = httpx.post(
+                f"https://api.telegram.org/bot{token}/{endpoint}",
+                json=payload,
+                timeout=15.0,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                edited += 1
+        except Exception as exc:
+            print(f"  [sold-out-edit] Failed for {cid}/{mid}: {exc}")
+    return edited
+
+
+def send_telegram(result: CheckResult) -> tuple[str, list[dict]]:
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
     caption = format_telegram_caption(result)
@@ -339,8 +412,12 @@ def send_telegram(result: CheckResult) -> None:
         ]
     }
 
+    sent_messages: list[dict] = []
+
     # 1. Always deliver to your private admin DM first (raises on error so retry works)
-    _send_telegram_card(token, chat_id, caption, reply_markup, result.image_url)
+    dm_meta = _send_telegram_card(token, chat_id, caption, reply_markup, result.image_url)
+    if dm_meta and dm_meta.get("message_id"):
+        sent_messages.append(dm_meta)
 
     # 2. Optionally broadcast to public/private Telegram channel(s) in TELEGRAM_CHANNEL_ID
     raw_channels = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
@@ -349,9 +426,13 @@ def send_telegram(result: CheckResult) -> None:
             if ch == str(chat_id).strip():
                 continue
             try:
-                _send_telegram_card(token, ch, caption, reply_markup, result.image_url)
+                ch_meta = _send_telegram_card(token, ch, caption, reply_markup, result.image_url)
+                if ch_meta and ch_meta.get("message_id"):
+                    sent_messages.append(ch_meta)
             except Exception as exc:
                 print(f"  [telegram-channel] Broadcast failed for {ch}: {exc}")
+
+    return caption, sent_messages
 
 
 def run_once() -> None:

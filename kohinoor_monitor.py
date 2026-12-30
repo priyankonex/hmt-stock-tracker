@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -16,6 +17,7 @@ import monitor
 
 BASE_URL = "https://www.hmtwatches.in/"
 STORE_PAGES = [
+    # Kohinoor Quartz & Automatic
     ("store-quartz-b1", "HMT Kohinoor Quartz B1 [hmtwatches.store]", "https://www.hmtwatches.store/product/0035cf80-48d5-4cf3-a02f-1f36b01071a5", "₹2899"),
     ("store-quartz-sunray", "HMT Kohinoor Quartz Sunray [hmtwatches.store]", "https://www.hmtwatches.store/product/3e3d31b3-236d-4611-bb9d-fffb268df514", "₹2599"),
     ("store-quartz-matte", "HMT Kohinoor Quartz Matte [hmtwatches.store]", "https://www.hmtwatches.store/product/1ebd9f44-2c38-4fa2-8596-67cda4608fed", "₹2599"),
@@ -27,11 +29,26 @@ STORE_PAGES = [
     ("store-quartz-b-green", "HMT Kohinoor Quartz B Green [hmtwatches.store]", "https://www.hmtwatches.store/product/00d1cff6-95e4-4f4b-92ea-1fce7a7d932d", "₹2899"),
     ("store-quartz-b-grey", "HMT Kohinoor Quartz B Grey [hmtwatches.store]", "https://www.hmtwatches.store/product/a2c92e96-d388-4922-bcfe-8d6b58af7589", "₹2899"),
     ("store-quartz-b-kannada-black", "HMT Kohinoor Quartz B Kannada Black [hmtwatches.store]", "https://www.hmtwatches.store/product/362eae8f-3ea9-41a4-a88b-2fea72d738e2", "₹2899"),
+    ("store-kohinoor-auto", "HMT Kohinoor Automatic [hmtwatches.store]", "https://www.hmtwatches.store/product/34aef933-9cb9-4a12-bbe3-7041e1c90677", "₹8999"),
+    # Tareeq, Himalaya, Vijay, Pilot
     ("store-tareeq-quartz", "HMT Tareeq Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/6a41455b-5f12-4ee9-bec2-185c45f1d569", "₹2499"),
+    ("store-himalaya-quartz-ips", "HMT Himalaya Quartz IPS [hmtwatches.store]", "https://www.hmtwatches.store/product/2ab8780d-a5f3-4c87-8051-dfc691d1cb11", "₹2699"),
+    ("store-vijay-lum-quartz", "HMT Vijay Lum Quartz [hmtwatches.store]", "https://www.hmtwatches.store/product/2464a34f-9126-4fb8-8a64-3b6dcc04133c", "₹3099"),
+    ("store-pilot-auto-black", "HMT Pilot Automatic Black [hmtwatches.store]", "https://www.hmtwatches.store/product/5cb806d1-3afa-4511-80b4-49e457c1cbab", "₹15499"),
+    # Sangam
+    ("store-sangam-mgss-06", "HMT Sangam MGSS 06 [hmtwatches.store]", "https://www.hmtwatches.store/product/20580712-e215-4fdc-8f22-47e2bac34a9b", "₹3299"),
+    ("store-sangam-mgss-05", "HMT Sangam MGSS 05 [hmtwatches.store]", "https://www.hmtwatches.store/product/03c72bca-7137-4e09-9fdb-d953ee8261f1", "₹3299"),
+    ("store-sangam-mgss-03", "HMT Sangam MGSS 03 [hmtwatches.store]", "https://www.hmtwatches.store/product/4ddd573c-c4cb-4192-a7cc-7560aba93808", "₹3299"),
+    # Stellar Open Heart & Tiffany
+    ("store-stellar-dass-04", "HMT Stellar DASS 04 Open Heart [hmtwatches.store]", "https://www.hmtwatches.store/product/bd4f707b-bd19-4139-bbba-89b62371bb89", "₹11499"),
+    ("store-stellar-dass-01-tiffany", "HMT Stellar DASS 01 Tiffany Blue [hmtwatches.store]", "https://www.hmtwatches.store/product/a9358a7b-5f03-405d-a6d0-17c5659ca750", "₹11499"),
+    # Kedar & Gandaberunda
+    ("store-kedar-gp", "HMT Kedar Premium GP [hmtwatches.store]", "https://www.hmtwatches.store/product/0d2b1018-7e2b-4f49-857f-2e0e089a319b", "₹9299"),
+    ("store-kedar-ss-b", "HMT Kedar Premium SS B [hmtwatches.store]", "https://www.hmtwatches.store/product/5286a8e0-5fb2-4e5d-8dee-edd5858139d0", "₹9299"),
     ("store-gandaberunda", "HMT Gandaberunda [hmtwatches.store]", "https://www.hmtwatches.store/product/ae83a55f-5649-4522-a719-839d6abae720", "₹2499"),
 ]
 
-# v3.0 Fast Lane vs. Round-Robin Slow Lane configuration
+# v3.2 Fast Lane vs. Round-Robin Slow Lane configuration
 FAST_KEYWORDS = (
     "kohinoor",
     "tareeq",
@@ -46,14 +63,12 @@ SLOW_KEYWORDS = (
     "gandaberunda",
     "kannadiga",
 )
-# Filtered lines split cleanly between Fast Lane (hype variants) and Slow Lane (secondary variants)
 STELLAR_FAST_TOKENS = ("dass-04", "dasl-04", "open-heart", "turquoise", "tiffany")
 STELLAR_SLOW_TOKENS = ("maroon", "red")
 SANGAM_FAST_TOKENS = ("white", "turquoise", "tiffany", "blue", "black")
-# Only run backup /search_products for core flagship lines (sitemap.xml already covers all models)
 SEARCH_BACKUP_KEYWORDS = ("kohinoor", "tareeq")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 STATE_FILE = Path("kohinoor_state.json")
 MAX_CONCURRENCY = 1
 STORE_CONCURRENCY = 4
@@ -391,7 +406,7 @@ def _short_watch_name(pid: str, name: str = "") -> str:
         return dial
     if series == "Kohinoor" and movement == "Automatic":
         return f"Kohinoor Auto {dial}"
-    if dial.lower() == series.lower():
+    if dial.lower() in (series.lower(), (movement or "").lower()):
         return series
     return f"{series} {dial}"
 
@@ -487,8 +502,7 @@ def build_history_message(query: str = "") -> str:
     return "\n".join(lines)
 
 
-def build_stock_message() -> str:
-    state = load_state()
+def _collect_live_stock(state: dict) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
     items = state.get("items", {})
     store_url_map = {pid: url for pid, _, url, _ in STORE_PAGES}
 
@@ -512,19 +526,44 @@ def build_stock_message() -> str:
         else:
             in_live.append((pid, rec))
 
-    total_live = len(in_live) + len(store_live)
-    if total_live == 0:
-        last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
-        return (
-            "<b>📦 In Stock Right Now (0 watches)</b>\n\n"
-            "Nothing is currently in stock across <code>hmtwatches.in</code> or <code>hmtwatches.store</code>.\n\n"
-            f"<i>Last scan: {last_scan} IST</i>"
-        )
+    in_live.sort(key=lambda x: (_short_watch_name(x[0], x[1]["name"]).lower(), x[0]))
+    store_live.sort(key=lambda x: (_short_watch_name(x[0], x[1]["name"]).lower(), x[0]))
+    return in_live, store_live
 
-    in_live.sort(key=lambda x: x[1]["checked"], reverse=True)
-    store_live.sort(key=lambda x: x[1]["checked"], reverse=True)
+
+def build_stock_message(
+    state: dict | None = None,
+    board_mode: bool = False,
+) -> tuple[str, str]:
+    """Returns (html_text, content_hash) for /stock and the auto-updating pinned board."""
+    st = state if state is not None else load_state()
+    in_live, store_live = _collect_live_stock(st)
+    total_live = len(in_live) + len(store_live)
+    last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
+
+    sig_rows = [
+        (pid, r["qty"], r["price"])
+        for pid, r in (in_live + store_live)
+    ]
+    content_hash = hashlib.sha1(json.dumps(sig_rows, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    if total_live == 0:
+        title = "<b>📌 Live HMT Stock Board (0 in stock)</b>" if board_mode else "<b>📦 In Stock Right Now (0 watches)</b>"
+        footer = (
+            f"<i>Updated: {last_scan} IST • Auto-updates when stock changes</i>"
+            if board_mode
+            else f"<i>Last scan: {last_scan} IST</i>"
+        )
+        text = (
+            f"{title}\n\n"
+            "Nothing is currently in stock across <code>hmtwatches.in</code> or <code>hmtwatches.store</code>.\n\n"
+            f"{footer}"
+        )
+        return text, content_hash
+
     known_qtys = [r["qty"] for _, r in (in_live + store_live) if isinstance(r["qty"], int)]
-    unit_summary = f" • {sum(known_qtys)} units" if known_qtys else ""
+    total_u = sum(known_qtys)
+    unit_summary = f" • {total_u} {'unit' if total_u == 1 else 'units'}" if known_qtys else ""
     watch_word = "watch" if total_live == 1 else "watches"
 
     def fmt_row(pid: str, r: dict) -> str:
@@ -539,7 +578,12 @@ def build_stock_message() -> str:
         link_str = f' • <a href="{html.escape(r["url"], quote=True)}">Buy</a>' if r["url"] else ""
         return f"{emoji} <b>{short}</b> — {q_str}{price_str}{link_str}"
 
-    lines = [f"<b>🔥 In Stock Right Now ({total_live} {watch_word}{unit_summary})</b>"]
+    heading = (
+        f"<b>📌 Live HMT Stock Board ({total_live} {watch_word}{unit_summary})</b>"
+        if board_mode
+        else f"<b>🔥 In Stock Right Now ({total_live} {watch_word}{unit_summary})</b>"
+    )
+    lines = [heading]
     if in_live:
         lines.append(f"\n<b><code>hmtwatches.in</code> ({len(in_live)})</b>")
         for pid, r in in_live[:35]:
@@ -548,9 +592,100 @@ def build_stock_message() -> str:
         lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_live)})</b>")
         for pid, r in store_live[:20]:
             lines.append(fmt_row(pid, r))
-    last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
-    lines.append(f"\n<i>Last scan: {last_scan} IST</i>")
-    return "\n".join(lines)
+    footer = (
+        f"\n<i>Updated: {last_scan} IST • Auto-updates silently on stock changes</i>"
+        if board_mode
+        else f"\n<i>Last scan: {last_scan} IST</i>"
+    )
+    lines.append(footer)
+    return "\n".join(lines), content_hash
+
+
+def sync_pinned_stock_board(state: dict) -> None:
+    """Maintains one silently auto-updating pinned Live Stock Board per channel in TELEGRAM_CHANNEL_ID."""
+    if os.getenv("DISABLE_PINNED_BOARD") == "1":
+        return
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    raw_channels = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+    admin_chat = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not raw_channels:
+        return
+
+    channels = [c.strip() for c in raw_channels.split(",") if c.strip() and c.strip() != admin_chat]
+    if not channels:
+        return
+
+    board_text, content_hash = build_stock_message(state=state, board_mode=True)
+    boards = state.setdefault("_pinned_boards", {})
+
+    for ch in channels:
+        rec = boards.get(ch) or {}
+        if rec.get("message_id") and rec.get("hash") == content_hash:
+            continue
+
+        msg_id = rec.get("message_id")
+        if msg_id:
+            try:
+                resp = httpx.post(
+                    f"https://api.telegram.org/bot{token}/editMessageText",
+                    json={
+                        "chat_id": ch,
+                        "message_id": msg_id,
+                        "text": board_text,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=15.0,
+                )
+                data = resp.json()
+                if resp.status_code == 200 and data.get("ok"):
+                    rec["hash"] = content_hash
+                    boards[ch] = rec
+                    continue
+                desc = (data.get("description") or "").lower()
+                if "message is not modified" in desc:
+                    rec["hash"] = content_hash
+                    boards[ch] = rec
+                    continue
+                if "message to edit not found" not in desc:
+                    print(f"  [pinned-board] Edit failed for {ch}: {data.get('description')}")
+                    continue
+            except Exception as exc:
+                print(f"  [pinned-board] Edit error for {ch}: {exc}")
+                continue
+
+        # Create & silently pin a new board message
+        try:
+            resp = httpx.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={
+                    "chat_id": ch,
+                    "text": board_text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "disable_notification": True,
+                },
+                timeout=15.0,
+            )
+            data = resp.json()
+            if resp.status_code == 200 and data.get("ok"):
+                new_mid = (data.get("result") or {}).get("message_id")
+                boards[ch] = {"message_id": new_mid, "hash": content_hash}
+                if new_mid:
+                    try:
+                        httpx.post(
+                            f"https://api.telegram.org/bot{token}/pinChatMessage",
+                            json={
+                                "chat_id": ch,
+                                "message_id": new_mid,
+                                "disable_notification": True,
+                            },
+                            timeout=15.0,
+                        )
+                    except Exception as pin_exc:
+                        print(f"  [pinned-board] Pin failed for {ch}: {pin_exc}")
+        except Exception as exc:
+            print(f"  [pinned-board] Send failed for {ch}: {exc}")
 
 
 def build_list_message(query: str = "") -> str:
@@ -615,10 +750,10 @@ def build_status_message() -> str:
     sleeping = _is_sleep_now()
     peak = _is_peak_now()
     if sleeping:
-        header = "<b>😴 HMT Tracker v3.0 • Sleeping</b>"
+        header = "<b>😴 HMT Tracker v3.2 • Sleeping</b>"
         mode_label = "🌙 Sleep Mode (resumes 8:00 AM IST)"
     else:
-        header = "<b>🟢 HMT Tracker v3.0 • Running</b>"
+        header = "<b>🟢 HMT Tracker v3.2 • Running</b>"
         mode_label = (
             f"⚡ Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s rest)"
             if peak
@@ -676,7 +811,7 @@ async def telegram_command_listener() -> None:
                     if text.startswith("/status"):
                         reply = build_status_message()
                     elif text.startswith("/stock") or text.startswith("/instock"):
-                        reply = build_stock_message()
+                        reply, _ = build_stock_message()
                     elif text.startswith("/list"):
                         parts = raw_text.split(None, 1)
                         query = parts[1] if len(parts) > 1 else ""
@@ -709,7 +844,7 @@ def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
     minutes = now_ist.hour * 60 + now_ist.minute
     if (8 * 60 + 45) <= minutes <= (9 * 60) and state.get("_last_heartbeat_date") != today:
         send_telegram_notice(
-            f"HMT Tracker v3.0 alive — watching {watch_count} HMT watches across hmtwatches.in & hmtwatches.store."
+            f"HMT Tracker v3.2 alive — watching {watch_count} HMT watches across hmtwatches.in & hmtwatches.store."
         )
         state["_last_heartbeat_date"] = today
 
@@ -719,7 +854,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     state = load_state()
     items = state.setdefault("items", {})
     baseline_done = state.get("_baseline_done", False)
-    needs_v3_baseline = state.get("_schema_version", 2) < SCHEMA_VERSION
+    needs_migration_baseline = state.get("_schema_version", 2) < SCHEMA_VERSION
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
     all_results: list[monitor.CheckResult] = []
     seen_ids: set[str] = set()
@@ -735,8 +870,8 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
         prev_status = entry.get("status", "unknown")
         now_ts = time.time()
 
-        # On first v3.0 boot, silently baseline newly added SKUs so already-in-stock models don't spam alerts
-        suppress_migration_alert = needs_v3_baseline and is_new_item
+        # On first migration boot, silently baseline newly added SKUs so already-in-stock models don't spam alerts
+        suppress_migration_alert = needs_migration_baseline and is_new_item
         cooldown_ok = (now_ts - entry.get("last_alerted_at", 0)) >= 300
         should_alert = (
             baseline_done
@@ -746,10 +881,26 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
             and cooldown_ok
         )
 
+        sold_out_edited = False
+        if prev_status == "in_stock" and result.status in ("out_of_stock", "removed"):
+            active_alert = entry.pop("active_alert", None)
+            if active_alert and active_alert.get("messages"):
+                elapsed = int(now_ts - active_alert.get("sent_at", now_ts))
+                n_ed = monitor.mark_alert_sold_out(active_alert, elapsed)
+                sold_out_edited = True
+                print(f"  SOLD OUT EDIT ({monitor.format_duration(elapsed)}, {n_ed} msgs): {result.name}")
+
         if should_alert:
             try:
-                monitor.send_telegram(result)
+                caption, sent_messages = monitor.send_telegram(result)
                 entry["last_alerted_at"] = now_ts
+                if sent_messages:
+                    entry["active_alert"] = {
+                        "sent_at": now_ts,
+                        "caption": caption,
+                        "messages": sent_messages,
+                        "url": result.url,
+                    }
                 hist = entry.setdefault("history", [])
                 hist.append({
                     "ts": int(now_ts),
@@ -770,7 +921,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
         entry["url"] = result.url
         entry["last_checked_at"] = now_ts
         items[result.product_id] = entry
-        if should_alert:
+        if should_alert or sold_out_edited:
             save_state(state)
 
     async def scan_hmt_in(client: httpx.AsyncClient) -> tuple[list[monitor.CheckResult], int, list[dict], list[dict]]:
@@ -782,8 +933,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
             return results, valid_count, [], []
 
         fast_watches, slow_watches = await get_cached_lanes(client)
-        # On first v3.0 migration cycle, scan all Slow Lane watches once so every new SKU is cleanly baselined
-        slow_batch = slow_watches if needs_v3_baseline else next_slow_lane_slice(slow_watches)
+        slow_batch = next_slow_lane_slice(slow_watches)
         to_scan = fast_watches + slow_batch
 
         for w in to_scan:
@@ -799,7 +949,7 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
 
         valid_count = sum(1 for r in results if r.status != "unknown")
         in_stock_count = sum(1 for r in results if r.status == "in_stock")
-        tag = "v3-baseline" if needs_v3_baseline else f"fast={len(fast_watches)}, slow_slice={len(slow_batch)}/{len(slow_watches)}"
+        tag = f"fast={len(fast_watches)}, slow_slice={len(slow_batch)}/{len(slow_watches)}"
         print(f"[hmtwatches.in] Checked {len(results)} HTML ({tag}; {valid_count} valid, {in_stock_count} in stock)")
         return results, valid_count, fast_watches, slow_watches
 
@@ -840,7 +990,6 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
             send_telegram_notice(f"HMT Tracker recovered: hmtwatches.in is back online ({in_valid_count} watches checked).")
         state["_in_zero_streak"] = 0
 
-    # Live in-stock count across all known items (including slow-lane items not in this cycle's slice)
     _LIVE_STATS["in_stock"] = sum(
         1 for entry in items.values() if entry.get("status") == "in_stock"
     )
@@ -857,9 +1006,10 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     else:
         state["_consecutive_errors"] = 0
         state["_baseline_done"] = True
-        if needs_v3_baseline and in_valid_count > 0:
+        if needs_migration_baseline and len(store_results) > 0:
             state["_schema_version"] = SCHEMA_VERSION
         maybe_send_daily_heartbeat(state, fast_total + slow_total + len(store_results))
+        sync_pinned_stock_board(state)
 
     save_state(state)
     return len(valid_results) > 0
@@ -885,7 +1035,6 @@ async def main_loop_async() -> None:
     if os.getenv("LOOP") == "1" and max_runtime == 0:
         cmd_task = asyncio.create_task(telegram_command_listener())
 
-    # Persistent HTTP/TLS client reuses connections & cookies -> much faster
     was_sleeping = False
     async with httpx.AsyncClient(http2=True, follow_redirects=True) as shared_client:
         _init_hmt_cookies(shared_client)
