@@ -424,9 +424,7 @@ def _is_sleep_now() -> bool:
 def _is_peak_now() -> bool:
     now_ist = monitor.datetime.now(monitor.IST)
     minutes = now_ist.hour * 60 + now_ist.minute
-    in_morning_peak = (8 * 60 + 45) <= minutes <= (14 * 60 + 45)
-    in_evening_peak = (16 * 60) <= minutes <= (21 * 60 + 15)
-    return in_morning_peak or in_evening_peak
+    return (8 * 60 + 45) <= minutes <= (21 * 60 + 15)
 
 
 def build_history_message(query: str = "") -> str:
@@ -483,9 +481,75 @@ def build_history_message(query: str = "") -> str:
             f"   └ {when} • {_format_qty_html(latest)}\n"
         )
     lines.append(
-        "<i>Peak windows: 9:30 AM–2:30 PM &amp; 4:10–9:00 PM IST</i>\n"
+        "<i>Peak hours: 8:45 AM–9:15 PM IST</i>\n"
         "<i>Details:</i> <code>/history dark blue</code>"
     )
+    return "\n".join(lines)
+
+
+def build_stock_message() -> str:
+    state = load_state()
+    items = state.get("items", {})
+    store_url_map = {pid: url for pid, _, url, _ in STORE_PAGES}
+
+    in_live: list[tuple[str, dict]] = []
+    store_live: list[tuple[str, dict]] = []
+    for pid, entry in items.items():
+        if entry.get("status") != "in_stock":
+            continue
+        url = entry.get("url") or store_url_map.get(pid) or (
+            f"{BASE_URL}{pid}" if pid.startswith("product-") else ""
+        )
+        rec = {
+            "name": entry.get("name") or _short_watch_name(pid),
+            "qty": entry.get("qty"),
+            "price": entry.get("price") or "",
+            "url": url,
+            "checked": entry.get("last_checked_at", 0),
+        }
+        if "hmtwatches.store" in url or pid.startswith("store-"):
+            store_live.append((pid, rec))
+        else:
+            in_live.append((pid, rec))
+
+    total_live = len(in_live) + len(store_live)
+    if total_live == 0:
+        last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
+        return (
+            "<b>📦 In Stock Right Now (0 watches)</b>\n\n"
+            "Nothing is currently in stock across <code>hmtwatches.in</code> or <code>hmtwatches.store</code>.\n\n"
+            f"<i>Last scan: {last_scan} IST</i>"
+        )
+
+    in_live.sort(key=lambda x: x[1]["checked"], reverse=True)
+    store_live.sort(key=lambda x: x[1]["checked"], reverse=True)
+    known_qtys = [r["qty"] for _, r in (in_live + store_live) if isinstance(r["qty"], int)]
+    unit_summary = f" • {sum(known_qtys)} units" if known_qtys else ""
+    watch_word = "watch" if total_live == 1 else "watches"
+
+    def fmt_row(pid: str, r: dict) -> str:
+        short = html.escape(_short_watch_name(pid, r["name"]))
+        emoji = _dial_emoji(r["name"])
+        qty = r["qty"]
+        if isinstance(qty, int):
+            q_str = f"<b>{qty} {'unit' if qty == 1 else 'units'}</b>"
+        else:
+            q_str = "<i>in stock</i>"
+        price_str = f" • {html.escape(r['price'])}" if r["price"] and r["price"] != "N/A" else ""
+        link_str = f' • <a href="{html.escape(r["url"], quote=True)}">Buy</a>' if r["url"] else ""
+        return f"{emoji} <b>{short}</b> — {q_str}{price_str}{link_str}"
+
+    lines = [f"<b>🔥 In Stock Right Now ({total_live} {watch_word}{unit_summary})</b>"]
+    if in_live:
+        lines.append(f"\n<b><code>hmtwatches.in</code> ({len(in_live)})</b>")
+        for pid, r in in_live[:35]:
+            lines.append(fmt_row(pid, r))
+    if store_live:
+        lines.append(f"\n<b><code>hmtwatches.store</code> ({len(store_live)})</b>")
+        for pid, r in store_live[:20]:
+            lines.append(fmt_row(pid, r))
+    last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
+    lines.append(f"\n<i>Last scan: {last_scan} IST</i>")
     return "\n".join(lines)
 
 
@@ -575,7 +639,7 @@ def build_status_message() -> str:
         f"• <code>hmtwatches.in</code> — {in_fast} Fast + {in_slow} Slow ({in_checked}/cycle, {in_ok})\n"
         f"• <code>hmtwatches.store</code> — {store_cnt} Watches (OK)\n"
         f"• <b>In Stock Now:</b> {stock_badge}\n\n"
-        f"<i>Commands:</i> /list • /list &lt;model&gt; • /history"
+        f"<i>Commands:</i> /stock • /list • /list &lt;model&gt; • /history"
     )
 
 
@@ -611,6 +675,8 @@ async def telegram_command_listener() -> None:
 
                     if text.startswith("/status"):
                         reply = build_status_message()
+                    elif text.startswith("/stock") or text.startswith("/instock"):
+                        reply = build_stock_message()
                     elif text.startswith("/list"):
                         parts = raw_text.split(None, 1)
                         query = parts[1] if len(parts) > 1 else ""
@@ -699,6 +765,9 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
 
         entry["name"] = result.name
         entry["status"] = result.status
+        entry["qty"] = result.stock_qty
+        entry["price"] = result.price
+        entry["url"] = result.url
         entry["last_checked_at"] = now_ts
         items[result.product_id] = entry
         if should_alert:

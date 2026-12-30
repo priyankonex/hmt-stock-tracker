@@ -210,7 +210,7 @@ def detect_series_and_movement(name: str, url: str = "") -> tuple[str, str | Non
     series_pattern = "|".join(re.escape(k) for k, _ in SERIES_MAP)
     dial = re.sub(
         rf"^hmt\s+(?:men'?s\s+|women'?s\s+|gents\s+|ladies\s+)?(?:{series_pattern})\s*"
-        r"(?:quartz|automatic)?\s*(?:b1|b)?\s*",
+        r"(?:(?:quartz|automatic)\b\s*)?(?:(?:b1|b)\b\s*)?",
         "",
         clean_name,
         flags=re.I,
