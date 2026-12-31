@@ -70,18 +70,30 @@ SEARCH_BACKUP_KEYWORDS = ("kohinoor", "tareeq")
 
 SCHEMA_VERSION = 4
 STATE_FILE = Path("kohinoor_state.json")
-MAX_CONCURRENCY = 1
+MAX_CONCURRENCY = 2
 STORE_CONCURRENCY = 4
-PER_PAGE_STAGGER_SECONDS = float(os.getenv("PER_PAGE_STAGGER_SECONDS", "0.5"))
+PER_PAGE_STAGGER_SECONDS = 0.25
+SAFE_MODE_STAGGER_SECONDS = 0.45
+SAFE_MODE_DURATION_SECONDS = 1800
 SLOW_LANE_BATCH_SIZE = int(os.getenv("SLOW_LANE_BATCH_SIZE", "8"))
 DISCOVERY_TTL_SECONDS = 1800  # Refresh sitemap & URL list every 30 minutes
 ERROR_ALERT_THRESHOLD = 10
-RATE_LIMIT_COOLDOWN = 300
+RATE_LIMIT_COOLDOWN = 45
 MAX_HISTORY_PER_ITEM = 100
 
 _DISCOVERY_CACHE: tuple[float, list[dict], list[dict]] = (0.0, [], [])
 _SITEMAP_CACHE: tuple[float, str] = (0.0, "")
 _HMT_IN_BACKOFF_UNTIL = 0.0
+_SAFE_MODE_UNTIL = 0.0
+
+
+def _active_in_speed() -> tuple[int, float, bool]:
+    """Returns (concurrency, stagger_secs, is_safe_mode) with auto-brake after 429."""
+    if time.time() < _SAFE_MODE_UNTIL:
+        return 1, SAFE_MODE_STAGGER_SECONDS, True
+    conc = max(1, int(os.getenv("HMT_CONCURRENCY", str(MAX_CONCURRENCY))))
+    stagger = max(0.05, float(os.getenv("PER_PAGE_STAGGER_SECONDS", str(PER_PAGE_STAGGER_SECONDS))))
+    return conc, stagger, False
 _SLOW_LANE_CURSOR = 0
 _LIVE_STATS: dict = {
     "started_at": time.time(),
@@ -293,7 +305,7 @@ async def check_one_async(
     client: httpx.AsyncClient, sem: asyncio.Semaphore, product: dict
 ) -> monitor.CheckResult:
     """Checks HTML product page directly (no ?_t= cache-buster; bypasses /product_view 429)."""
-    global _HMT_IN_BACKOFF_UNTIL
+    global _HMT_IN_BACKOFF_UNTIL, _SAFE_MODE_UNTIL
 
     async with sem:
         for attempt in range(2):
@@ -308,7 +320,8 @@ async def check_one_async(
                     retry_after = int(resp.headers.get("Retry-After", RATE_LIMIT_COOLDOWN))
                     wait_s = max(retry_after, RATE_LIMIT_COOLDOWN)
                     _HMT_IN_BACKOFF_UNTIL = time.time() + wait_s
-                    print(f"  [hmtwatches.in] HTTP 429 — pausing hmtwatches.in for {wait_s}s")
+                    _SAFE_MODE_UNTIL = time.time() + SAFE_MODE_DURATION_SECONDS
+                    print(f"  [hmtwatches.in] HTTP 429 — pausing {wait_s}s + auto-braking to 1x Safe Mode for 30m")
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "unknown")
                 if resp.status_code == 404:
                     return monitor.CheckResult(product["id"], product["name"], product["url"], "removed")
@@ -754,7 +767,12 @@ def build_list_message(query: str = "") -> str:
 def build_status_message() -> str:
     uptime_mins = int((time.time() - _LIVE_STATS["started_at"]) // 60)
     hours, mins = divmod(uptime_mins, 60)
-    in_ok = "OK" if time.time() >= _HMT_IN_BACKOFF_UNTIL else f"429 ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
+    if time.time() < _HMT_IN_BACKOFF_UNTIL:
+        in_ok = f"429 ({int(_HMT_IN_BACKOFF_UNTIL - time.time())}s)"
+    elif time.time() < _SAFE_MODE_UNTIL:
+        in_ok = "Safe 1x"
+    else:
+        in_ok = "OK"
     in_fast = _LIVE_STATS.get("in_fast_total", 0)
     in_slow = _LIVE_STATS.get("in_slow_total", 0)
     in_total = in_fast + in_slow
@@ -768,7 +786,7 @@ def build_status_message() -> str:
         mode_short = "Sleep (resumes 8 AM)"
     elif peak:
         header = "<b>🟢 HMT Tracker v3.3</b>"
-        mode_short = f"Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s)"
+        mode_short = f"Peak ({os.getenv('PEAK_POLL_SECONDS', '6')}s)"
     else:
         header = "<b>🟢 HMT Tracker v3.3</b>"
         mode_short = f"Off-Peak ({os.getenv('POLL_SECONDS', '30')}s)"
@@ -868,7 +886,8 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
     items = state.setdefault("items", {})
     baseline_done = state.get("_baseline_done", False)
     needs_migration_baseline = state.get("_schema_version", 2) < SCHEMA_VERSION
-    sem = asyncio.Semaphore(MAX_CONCURRENCY)
+    in_conc, in_stagger, _ = _active_in_speed()
+    sem = asyncio.Semaphore(in_conc)
     all_results: list[monitor.CheckResult] = []
     seen_ids: set[str] = set()
     in_valid_count = 0
@@ -962,25 +981,36 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
                 state["_known_in_ids"] = sorted(known_ids)
 
         slow_batch = next_slow_lane_slice(slow_watches)
-        to_scan = newly_listed + fast_watches + slow_batch
+        raw_to_scan = newly_listed + fast_watches + slow_batch
         newly_listed_ids = {w["id"] for w in newly_listed}
 
-        for w in to_scan:
-            if w["id"] in seen_ids:
-                continue
-            seen_ids.add(w["id"])
-            if time.time() < _HMT_IN_BACKOFF_UNTIL:
-                break
-            res = await check_one_async(client, sem, w)
-            if w["id"] in newly_listed_ids and res.status == "out_of_stock":
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        for w in raw_to_scan:
+            if w["id"] not in seen_ids:
+                seen_ids.add(w["id"])
+                queue.put_nowait(w)
+
+        async def worker() -> None:
+            while not queue.empty():
+                if time.time() < _HMT_IN_BACKOFF_UNTIL:
+                    break
                 try:
-                    monitor.send_new_listing_telegram(res)
-                    print(f"  NEW LISTING ALERT SENT: {res.name} ({res.price})")
-                except Exception as exc:
-                    print(f"  New listing alert failed for {res.name}: {exc}")
-            process_result(res)
-            results.append(res)
-            await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
+                    w = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                res = await check_one_async(client, sem, w)
+                if w["id"] in newly_listed_ids and res.status == "out_of_stock":
+                    try:
+                        monitor.send_new_listing_telegram(res)
+                        print(f"  NEW LISTING ALERT SENT: {res.name} ({res.price})")
+                    except Exception as exc:
+                        print(f"  New listing alert failed for {res.name}: {exc}")
+                process_result(res)
+                results.append(res)
+                if not queue.empty() and time.time() >= _HMT_IN_BACKOFF_UNTIL:
+                    await asyncio.sleep(in_stagger)
+
+        await asyncio.gather(*(worker() for _ in range(in_conc)))
 
         valid_count = sum(1 for r in results if r.status != "unknown")
         in_stock_count = sum(1 for r in results if r.status == "in_stock")
@@ -1056,10 +1086,10 @@ def run_collection_cycle() -> bool:
 
 def get_poll_interval() -> float:
     if _is_peak_now():
-        base = int(os.getenv("PEAK_POLL_SECONDS", "10"))
+        base = int(os.getenv("PEAK_POLL_SECONDS", "6"))
     else:
         base = int(os.getenv("POLL_SECONDS", "30"))
-    return max(8.0, base + random.uniform(-0.15 * base, 0.15 * base))
+    return max(5.0, base + random.uniform(-0.15 * base, 0.15 * base))
 
 
 async def main_loop_async() -> None:
