@@ -217,7 +217,47 @@ def detect_series_and_movement(name: str, url: str = "") -> tuple[str, str | Non
     ).strip()
     if not dial:
         dial = movement or series
-    return series, movement, dial
+    return series, movement, clean_hmt_casing(dial)
+
+
+_HMT_ACRONYMS = {
+    "hmt": "HMT", "ips": "IPS", "ls": "LS", "gp": "GP", "ss": "SS",
+    "lbs": "LBS", "hq": "HQ", "b1": "B1", "mgss": "MGSS", "jgss": "JGSS",
+    "jlss": "JLSS", "jggl": "JGGL", "jgsl": "JGSL", "jlgl": "JLGL",
+    "jlsl": "JLSL", "dass": "DASS", "dasl": "DASL", "nass": "NASS",
+    "np": "NP",
+}
+
+
+def clean_hmt_casing(text: str) -> str:
+    """Fixes title-cased HMT codes (Mgss->MGSS, Gp->GP, Ips->IPS, Yellow2->Yellow 2)."""
+    fixed = re.sub(r"([A-Za-z])(\d+)\b", lambda m: f"{m.group(1)} {m.group(2)}" if m.group(1).lower() != "b" else m.group(0), text)
+    tokens = []
+    for tok in fixed.split():
+        low = tok.lower()
+        tokens.append(_HMT_ACRONYMS.get(low, tok))
+    return " ".join(tokens)
+
+
+def format_price_inr(raw: str) -> str:
+    if not raw or raw == "N/A":
+        return "N/A"
+    m = re.search(r"(\d[\d,]*)", raw)
+    if not m:
+        return raw.strip()
+    return f"₹{int(m.group(1).replace(',', '')):,}"
+
+
+def build_alert_title(name: str, url: str = "") -> str:
+    """Builds clean title like 'Himalaya Green IPS Quartz' without redundant words."""
+    series, movement, dial = detect_series_and_movement(name, url)
+    parts = [series]
+    if dial and dial.lower() not in (series.lower(), (movement or "").lower()):
+        parts.append(dial)
+    title = " ".join(parts)
+    if movement and movement.lower() not in title.lower():
+        title = f"{title} {movement}"
+    return clean_hmt_casing(title)
 
 
 def dial_emoji(text: str) -> str:
@@ -308,38 +348,30 @@ def format_telegram_caption(result: CheckResult, now_ist: str | None = None) -> 
     import html as _html
 
     now_str = now_ist or datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
-    clean_name = re.sub(r"\s*\[hmtwatches\.store\]", "", result.name, flags=re.I).strip()
-    series, movement, dial = detect_series_and_movement(result.name, result.url)
-    emoji = dial_emoji(f"{dial} {clean_name}")
+    clean_name = clean_hmt_casing(re.sub(r"\s*\[hmtwatches\.store\]", "", result.name, flags=re.I).strip())
+    _, movement, _ = detect_series_and_movement(result.name, result.url)
+    title = build_alert_title(result.name, result.url)
+    emoji = dial_emoji(f"{title} {clean_name}")
 
-    store = "hmtwatches.store" if "hmtwatches.store" in result.url else "hmtwatches.in"
-    move_tag = f" [{movement}]" if movement else ""
-    stock_badge = f" ({result.stock_qty} left)" if result.stock_qty is not None else ""
+    price_str = format_price_inr(result.price)
     if result.stock_qty is not None:
         unit_word = "unit" if result.stock_qty == 1 else "units"
         stock_val = f"{result.stock_qty} {unit_word}"
     else:
         stock_val = "Available"
 
-    title_core = (
-        f"{series}{move_tag}"
-        if (not dial or dial.lower() in (series.lower(), (movement or "").lower()))
-        else f"{dial} • {series}{move_tag}"
-    )
     lines = [
-        f"{emoji} <b>{_html.escape(title_core)}{stock_badge}</b>",
+        f"{emoji} <b>{_html.escape(title)}</b>",
         "",
         f"📦 <b>Product:</b> {_html.escape(clean_name)}",
-        f"💰 <b>Price:</b> {_html.escape(result.price)}",
+        f"💰 <b>Price:</b> {_html.escape(price_str)}",
         f"📊 <b>Total Stock:</b> {stock_val}",
-        f"⌚ <b>Series:</b> {series}",
     ]
     if movement:
         lines.append(f"⚙️ <b>Movement:</b> {movement}")
     lines.extend([
         f"🕒 <b>Detected:</b> {now_str}",
         "✅ <b>In stock:</b> Available",
-        f"🌐 <b>Website:</b> {store}",
     ])
     return "\n".join(lines)
 
@@ -348,6 +380,8 @@ def build_sold_out_caption(original_caption: str, duration_str: str) -> str:
     sold_line = f"❌ <b>Sold out</b> <i>(lasted {duration_str})</i>"
     if "✅ <b>In stock:</b> Available" in original_caption:
         return original_caption.replace("✅ <b>In stock:</b> Available", sold_line, 1)
+    if "<b>Status:</b> Available" in original_caption:
+        return original_caption.replace("<b>Status:</b> Available", sold_line, 1)
     return f"{original_caption}\n{sold_line}"
 
 
@@ -362,7 +396,7 @@ def mark_alert_sold_out(active_alert: dict, elapsed_seconds: int) -> int:
     updated_caption = build_sold_out_caption(active_alert.get("caption", ""), duration_str)
     url = active_alert.get("url")
     reply_markup = (
-        {"inline_keyboard": [[{"text": f"❌ Sold Out ({duration_str})", "url": url}]]}
+        {"inline_keyboard": [[{"text": f"Sold Out ({duration_str})", "url": url}]]}
         if url
         else None
     )
@@ -399,6 +433,42 @@ def mark_alert_sold_out(active_alert: dict, elapsed_seconds: int) -> int:
         except Exception as exc:
             print(f"  [sold-out-edit] Failed for {cid}/{mid}: {exc}")
     return edited
+
+
+def send_new_listing_telegram(result: CheckResult) -> None:
+    """Broadcasts a clean New HMT Listing alert when a brand-new SKU appears in sitemap.xml."""
+    import html as _html
+
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    now_str = datetime.now(IST).strftime("%d %b, %I:%M %p IST")
+    title = build_alert_title(result.name, result.url)
+    price_str = format_price_inr(result.price)
+    store = "hmtwatches.store" if "hmtwatches.store" in result.url else "hmtwatches.in"
+    status_label = "In Stock" if result.status == "in_stock" else "Listed (Out of Stock / Coming Soon)"
+
+    caption = "\n".join([
+        f"🆕 <b>New Listing · {_html.escape(title)}</b>",
+        "",
+        f"<b>Price:</b> {_html.escape(price_str)}",
+        f"<b>Status:</b> {status_label}",
+        f"<b>Spotted:</b> {now_str}",
+        f"<b>Store:</b> {store}",
+    ])
+    reply_markup = {
+        "inline_keyboard": [[{"text": "View Listing", "url": result.url}]]
+    }
+
+    _send_telegram_card(token, chat_id, caption, reply_markup, result.image_url)
+    raw_channels = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+    if raw_channels:
+        for ch in [c.strip() for c in raw_channels.split(",") if c.strip()]:
+            if ch == str(chat_id).strip():
+                continue
+            try:
+                _send_telegram_card(token, ch, caption, reply_markup, result.image_url)
+            except Exception as exc:
+                print(f"  [new-listing] Broadcast failed for {ch}: {exc}")
 
 
 def send_telegram(result: CheckResult) -> tuple[str, list[dict]]:

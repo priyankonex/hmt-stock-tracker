@@ -403,12 +403,12 @@ def _short_watch_name(pid: str, name: str = "") -> str:
     clean = re.sub(r"\s*\[hmtwatches\.store\]", "", raw, flags=re.I).strip()
     series, movement, dial = monitor.detect_series_and_movement(clean)
     if series == "Kohinoor" and movement != "Automatic":
-        return dial
+        return monitor.clean_hmt_casing(dial)
     if series == "Kohinoor" and movement == "Automatic":
-        return f"Kohinoor Auto {dial}"
+        return monitor.clean_hmt_casing(f"Kohinoor Auto {dial}")
     if dial.lower() in (series.lower(), (movement or "").lower()):
         return series
-    return f"{series} {dial}"
+    return monitor.clean_hmt_casing(f"{series} {dial}")
 
 
 def _compact_ist(ist_str: str) -> str:
@@ -550,14 +550,14 @@ def build_stock_message(
     state: dict | None = None,
     board_mode: bool = False,
 ) -> tuple[str, str]:
-    """Returns (html_text, content_hash) for /stock and the auto-updating pinned board."""
+    """Returns (html_text, content_hash) for /stock and the emoji-free pinned board."""
     st = state if state is not None else load_state()
     in_live, store_live = _collect_live_stock(st)
     total_live = len(in_live) + len(store_live)
     last_scan = html.escape(_compact_ist(_LIVE_STATS["last_scan_ist"]))
 
     sig_rows = [
-        ("v2", pid, r["qty"], r["price"])
+        ("v3", pid, r["qty"], r["price"])
         for pid, r in (in_live + store_live)
     ]
     content_hash = hashlib.sha1(json.dumps(sig_rows, sort_keys=True).encode("utf-8")).hexdigest()[:16]
@@ -565,14 +565,14 @@ def build_stock_message(
     if total_live == 0:
         if board_mode:
             text = (
-                "<b>📌 Live HMT Stock Board</b>\n"
+                "<b>Live HMT Stock Board</b>\n"
                 "<i>Real-time list of tracked HMT watches currently in stock.</i>\n\n"
                 "All tracked watches are currently out of stock.\n\n"
                 f"<i>Updated {last_scan} IST</i>"
             )
         else:
             text = (
-                "<b>📦 In Stock Right Now (0)</b>\n\n"
+                "<b>In Stock Right Now (0)</b>\n\n"
                 "Nothing is currently in stock.\n\n"
                 f"<i>Last scan: {last_scan} IST</i>"
             )
@@ -580,7 +580,6 @@ def build_stock_message(
 
     def fmt_row(pid: str, r: dict) -> str:
         short = html.escape(_short_watch_name(pid, r["name"]))
-        emoji = _dial_emoji(r["name"])
         parts: list[str] = []
         qty = r["qty"]
         if isinstance(qty, int):
@@ -593,16 +592,16 @@ def build_stock_message(
         if r["url"]:
             parts.append(f'<a href="{html.escape(r["url"], quote=True)}">Buy →</a>')
         meta = " · ".join(parts)
-        return f"{emoji} <b>{short}</b>\n   {meta}"
+        return f"• <b>{short}</b>\n  {meta}"
 
     if board_mode:
         lines = [
-            "<b>📌 Live HMT Stock Board</b>",
+            "<b>Live HMT Stock Board</b>",
             "<i>Real-time list of tracked HMT watches currently in stock.</i>",
         ]
     else:
         watch_word = "watch" if total_live == 1 else "watches"
-        lines = [f"<b>🔥 In Stock Right Now ({total_live} {watch_word})</b>"]
+        lines = [f"<b>In Stock Right Now ({total_live} {watch_word})</b>"]
 
     if in_live:
         lines.append(f"\n<b>hmtwatches.in</b> · {len(in_live)} available\n")
@@ -765,13 +764,13 @@ def build_status_message() -> str:
     sleeping = _is_sleep_now()
     peak = _is_peak_now()
     if sleeping:
-        header = "<b>😴 HMT Tracker v3.2</b>"
+        header = "<b>😴 HMT Tracker v3.3</b>"
         mode_short = "Sleep (resumes 8 AM)"
     elif peak:
-        header = "<b>🟢 HMT Tracker v3.2</b>"
+        header = "<b>🟢 HMT Tracker v3.3</b>"
         mode_short = f"Peak ({os.getenv('PEAK_POLL_SECONDS', '10')}s)"
     else:
-        header = "<b>🟢 HMT Tracker v3.2</b>"
+        header = "<b>🟢 HMT Tracker v3.3</b>"
         mode_short = f"Off-Peak ({os.getenv('POLL_SECONDS', '30')}s)"
 
     scan_secs = _LIVE_STATS.get("last_scan_secs", 0.0)
@@ -858,7 +857,7 @@ def maybe_send_daily_heartbeat(state: dict, watch_count: int) -> None:
     minutes = now_ist.hour * 60 + now_ist.minute
     if (8 * 60 + 45) <= minutes <= (9 * 60) and state.get("_last_heartbeat_date") != today:
         send_telegram_notice(
-            f"HMT Tracker v3.2 alive — watching {watch_count} HMT watches across hmtwatches.in & hmtwatches.store."
+            f"HMT Tracker v3.3 alive — watching {watch_count} HMT watches across hmtwatches.in & hmtwatches.store."
         )
         state["_last_heartbeat_date"] = today
 
@@ -947,8 +946,24 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
             return results, valid_count, [], []
 
         fast_watches, slow_watches = await get_cached_lanes(client)
+        all_discovered = fast_watches + slow_watches
+        known_ids = set(state.get("_known_in_ids") or [])
+        newly_listed: list[dict] = []
+        if not known_ids:
+            # First v3.3 boot: seed known sitemap IDs silently
+            state["_known_in_ids"] = sorted(w["id"] for w in all_discovered)
+        else:
+            for w in all_discovered:
+                if w["id"] not in known_ids:
+                    known_ids.add(w["id"])
+                    if w["id"] not in items:
+                        newly_listed.append(w)
+            if newly_listed:
+                state["_known_in_ids"] = sorted(known_ids)
+
         slow_batch = next_slow_lane_slice(slow_watches)
-        to_scan = fast_watches + slow_batch
+        to_scan = newly_listed + fast_watches + slow_batch
+        newly_listed_ids = {w["id"] for w in newly_listed}
 
         for w in to_scan:
             if w["id"] in seen_ids:
@@ -957,6 +972,12 @@ async def run_collection_cycle_async(shared_client: httpx.AsyncClient | None = N
             if time.time() < _HMT_IN_BACKOFF_UNTIL:
                 break
             res = await check_one_async(client, sem, w)
+            if w["id"] in newly_listed_ids and res.status == "out_of_stock":
+                try:
+                    monitor.send_new_listing_telegram(res)
+                    print(f"  NEW LISTING ALERT SENT: {res.name} ({res.price})")
+                except Exception as exc:
+                    print(f"  New listing alert failed for {res.name}: {exc}")
             process_result(res)
             results.append(res)
             await asyncio.sleep(PER_PAGE_STAGGER_SECONDS)
